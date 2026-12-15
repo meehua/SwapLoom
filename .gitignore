@@ -1,0 +1,24 @@
+# Build outputs
+/dist/
+*.zip
+*.sha256
+
+# Node / test artifacts
+node_modules/
+tests/webui/shots/
+
+# Python
+__pycache__/
+*.pyc
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+
+# Editors / OS junk
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
