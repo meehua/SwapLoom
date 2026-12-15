@@ -1,0 +1,1468 @@
+#!/system/bin/sh
+# SwapLoom backend - ZRAM and loop-backed swap manager for APatch / KernelSU / Magisk.
+# Designed for Android Linux kernels 4.x - 6.x. POSIX shell + BusyBox ash compatible.
+
+MODDIR=${0%/*}
+[ "$MODDIR" = "$0" ] && MODDIR="."
+
+DATA_DIR=${SWAPLOOM_DATA:-/data/adb/swaploom}
+DATA_DIR=${DATA_DIR%/}
+CONFIG_FILE="$DATA_DIR/config.conf"
+LOG_FILE="$DATA_DIR/swaploom.log"
+STATE_FILE="$DATA_DIR/loop.state"
+BOOT_STATUS_FILE="$DATA_DIR/boot-status"
+LOOP_FILE="$DATA_DIR/swapfile.img"
+LOCK_DIR="$DATA_DIR/.lock.d"
+LOCK_HELD=0
+
+ERR_MSG=""
+RESULT_NOTE=""
+SC_BB=""
+for _bb in /data/adb/ap/bin/busybox /data/adb/ksu/bin/busybox /data/adb/magisk/busybox; do
+    if [ -x "$_bb" ]; then SC_BB="$_bb"; break; fi
+done
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+
+sc_oneline() {
+    printf '%s' "$1" | tr '\r\n' '  '
+}
+
+sc_uint_norm() {
+    v=$1
+    case "$v" in ''|*[!0-9]*) return 1 ;; esac
+    [ "${#v}" -le 16 ] || return 1
+    while [ "${#v}" -gt 1 ] && [ "${v#0}" != "$v" ]; do
+        v=${v#0}
+    done
+    printf '%s\n' "$v"
+}
+
+sc_parse_range() {
+    n=$(sc_uint_norm "$1") || return 1
+    # Keep values well inside 32-bit range: mksh on Android evaluates $(( ))
+    # with 32-bit arithmetic, so larger numbers are handled as strings / awk.
+    [ "${#n}" -le 9 ] || return 1
+    [ "$n" -ge "$2" ] && [ "$n" -le "$3" ] || return 1
+    printf '%s\n' "$n"
+}
+
+# MiB -> bytes as a decimal string (avoids 32-bit shell arithmetic overflow).
+sc_mb_to_bytes() {
+    awk -v mb="$1" 'BEGIN { printf "%.0f\n", mb * 1048576 }'
+}
+
+sc_valid_algo() {
+    case "$1" in ''|*[!A-Za-z0-9_-]*) return 1 ;; esac
+    [ "${#1}" -le 24 ] || return 1
+    return 0
+}
+
+sc_find_tool() {
+    _t=$1
+    for _p in "/system/bin/$_t" "/vendor/bin/$_t" "/usr/bin/$_t" "/usr/sbin/$_t" "/bin/$_t" "/sbin/$_t"; do
+        if [ -x "$_p" ]; then printf '%s\n' "$_p"; return 0; fi
+    done
+    _c=$(command -v "$_t" 2>/dev/null)
+    if [ -n "$_c" ] && [ -x "$_c" ]; then printf '%s\n' "$_c"; return 0; fi
+    return 1
+}
+
+sc_run_tool() {
+    _t=$1
+    shift
+    _p=$(sc_find_tool "$_t" 2>/dev/null) || _p=""
+    if [ -n "$_p" ]; then "$_p" "$@"; return $?; fi
+    if [ -n "$SC_BB" ]; then "$SC_BB" "$_t" "$@"; return $?; fi
+    return 127
+}
+
+sc_has_tool() {
+    if _p=$(sc_find_tool "$1" 2>/dev/null); then return 0; fi
+    if [ -n "$SC_BB" ] && "$SC_BB" "$1" --help >/dev/null 2>&1; then return 0; fi
+    return 1
+}
+
+sc_log() {
+    [ -d "$DATA_DIR" ] || return 0
+    printf '[%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null)" "$*" >> "$LOG_FILE" 2>/dev/null
+}
+
+sc_rotate_log() {
+    [ -f "$LOG_FILE" ] || return 0
+    _sz=$(wc -c < "$LOG_FILE" 2>/dev/null | tr -d ' ')
+    case "$_sz" in ''|*[!0-9]*) return 0 ;; esac
+    if [ "$_sz" -gt 262144 ]; then
+        mv -f "$LOG_FILE" "$LOG_FILE.1" 2>/dev/null || true
+    fi
+}
+
+sc_ensure_dirs() {
+    case "$DATA_DIR" in
+        '') ERR_MSG="数据目录为空"; return 1 ;;
+        /*) ;;
+        *) ERR_MSG="数据目录必须是绝对路径"; return 1 ;;
+    esac
+    if [ ! -d "$DATA_DIR" ]; then
+        mkdir -p "$DATA_DIR" 2>/dev/null || { ERR_MSG="无法创建数据目录 $DATA_DIR"; return 1; }
+    fi
+    chmod 700 "$DATA_DIR" 2>/dev/null || true
+    return 0
+}
+
+# Mutex via atomic mkdir. flock-based fd locking is unreliable here: Android's
+# mksh marks inherited fds close-on-exec, and Toybox/BusyBox flock lack -w.
+sc_lock_pid_alive() {
+    _lpid=$(cat "$LOCK_DIR/pid" 2>/dev/null | tr -d ' \r\n')
+    case "$_lpid" in ''|*[!0-9]*) return 1 ;; esac
+    kill -0 "$_lpid" 2>/dev/null
+}
+
+sc_lock_stale() {
+    [ -d "$LOCK_DIR" ] || return 1
+    if [ -f "$LOCK_DIR/pid" ]; then
+        sc_lock_pid_alive && return 1
+        return 0
+    fi
+    # Holder died between mkdir and writing its pid file: expire by age.
+    _age=$(stat -c %Y "$LOCK_DIR" 2>/dev/null) || return 1
+    _now=$(date +%s 2>/dev/null) || return 1
+    case "$_age$_now" in ''|*[!0-9]*) return 1 ;; esac
+    [ $((_now - _age)) -ge 5 ]
+}
+
+sc_unlock() {
+    if [ "$LOCK_HELD" = "1" ]; then
+        rm -rf "$LOCK_DIR" 2>/dev/null
+        LOCK_HELD=0
+    fi
+    return 0
+}
+
+sc_lock() {
+    _wait=${1:-45}
+    mkdir -p "$DATA_DIR" 2>/dev/null
+    _tries=$((_wait * 5))
+    [ "$_tries" -ge 1 ] || _tries=1
+    while [ "$_tries" -gt 0 ]; do
+        if mkdir "$LOCK_DIR" 2>/dev/null; then
+            LOCK_HELD=1
+            printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null
+            trap 'sc_unlock' EXIT
+            trap 'sc_unlock; exit 130' INT TERM HUP
+            return 0
+        fi
+        if sc_lock_stale; then
+            rm -rf "$LOCK_DIR" 2>/dev/null
+            [ -d "$LOCK_DIR" ] || continue
+        fi
+        _tries=$((_tries - 1))
+        sleep 0.2 2>/dev/null || sleep 1
+    done
+    ERR_MSG="另一个操作正在进行，请稍后重试"
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+sc_meminfo_tuple() {
+    awk '
+        /^MemTotal:/{t=$2} /^MemAvailable:/{a=$2} /^MemFree:/{f=$2}
+        /^Buffers:/{b=$2} /^Cached:/{c=$2}
+        /^SwapTotal:/{st=$2} /^SwapFree:/{sf=$2} /^SwapCached:/{sc=$2}
+        END {
+            if (a == "") a = f + b + c
+            printf "%d %d %d %d %d %d\n", t + 0, a + 0, f + 0, st + 0, sf + 0, sc + 0
+        }' /proc/meminfo 2>/dev/null
+}
+
+sc_data_avail_kb() {
+    _probe="$DATA_DIR"
+    [ -d "$_probe" ] || _probe=/data
+    [ -d "$_probe" ] || _probe=/
+    _avail=$(sc_run_tool df -Pk "$_probe" 2>/dev/null | awk 'NR==2 {print $4; exit}')
+    case "$_avail" in ''|*[!0-9]*) _avail=0 ;; esac
+    printf '%s\n' "$_avail"
+}
+
+sc_default_algo() {
+    _file=/sys/block/zram0/comp_algorithm
+    if [ -r "$_file" ]; then
+        for _a in lz4 zstd lzo-rle lzo lz4hc deflate 842; do
+            if sc_zram_algo_supported 0 "$_a"; then
+                printf '%s\n' "$_a"
+                return 0
+            fi
+        done
+    fi
+    printf 'lz4\n'
+}
+
+sc_set_defaults() {
+    _mi=$(sc_meminfo_tuple)
+    set -- $_mi
+    _ram_kb=${1:-0}
+    _ram_mb=$((_ram_kb / 1024))
+    [ "$_ram_mb" -ge 512 ] || _ram_mb=512
+
+    AUTO_APPLY=1
+    SWAPPINESS=100
+
+    ZRAM_ENABLED=1
+    ZRAM_DEV=0
+    ZRAM_SIZE_MB=$(( (_ram_mb / 2 + 511) / 512 * 512 ))
+    [ "$ZRAM_SIZE_MB" -ge 512 ] || ZRAM_SIZE_MB=512
+    if [ "$ZRAM_SIZE_MB" -gt 8192 ]; then ZRAM_SIZE_MB=8192; fi
+    ZRAM_ALGO=$(sc_default_algo)
+    ZRAM_PRIORITY=100
+    ZRAM_MEM_LIMIT_MB=0
+
+    LOOP_SIZE_MB=2048
+    LOOP_PRIORITY=10
+    LOOP_ENABLED=1
+    _avail=$(sc_data_avail_kb)
+    if [ "$_avail" -lt $(( (LOOP_SIZE_MB + 2048) * 1024 )) ]; then
+        if [ "$_avail" -ge $(( (1024 + 2048) * 1024 )) ]; then
+            LOOP_SIZE_MB=1024
+        else
+            LOOP_SIZE_MB=1024
+            LOOP_ENABLED=0
+        fi
+    fi
+}
+
+sc_sanitize_config() {
+    [ "$AUTO_APPLY" = "0" ] || [ "$AUTO_APPLY" = "1" ] || AUTO_APPLY=1
+
+    SWAPPINESS=$(sc_uint_norm "${SWAPPINESS:-}") || SWAPPINESS=100
+    [ "$SWAPPINESS" -le 100 ] || SWAPPINESS=100
+
+    [ "$ZRAM_ENABLED" = "0" ] || [ "$ZRAM_ENABLED" = "1" ] || ZRAM_ENABLED=1
+    ZRAM_DEV=$(sc_parse_range "${ZRAM_DEV:-}" 0 31) || ZRAM_DEV=0
+    ZRAM_SIZE_MB=$(sc_parse_range "${ZRAM_SIZE_MB:-}" 64 65536) || ZRAM_SIZE_MB=2048
+    if ! sc_valid_algo "${ZRAM_ALGO:-}"; then ZRAM_ALGO=$(sc_default_algo); fi
+    ZRAM_PRIORITY=$(sc_parse_range "${ZRAM_PRIORITY:-}" 0 32767) || ZRAM_PRIORITY=100
+    ZRAM_MEM_LIMIT_MB=$(sc_parse_range "${ZRAM_MEM_LIMIT_MB:-}" 0 65536) || ZRAM_MEM_LIMIT_MB=0
+    if [ "$ZRAM_MEM_LIMIT_MB" -gt 0 ] && [ "$ZRAM_MEM_LIMIT_MB" -gt "$ZRAM_SIZE_MB" ]; then
+        ZRAM_MEM_LIMIT_MB=$ZRAM_SIZE_MB
+    fi
+
+    [ "$LOOP_ENABLED" = "0" ] || [ "$LOOP_ENABLED" = "1" ] || LOOP_ENABLED=1
+    LOOP_SIZE_MB=$(sc_parse_range "${LOOP_SIZE_MB:-}" 64 65536) || LOOP_SIZE_MB=2048
+    LOOP_PRIORITY=$(sc_parse_range "${LOOP_PRIORITY:-}" 0 32767) || LOOP_PRIORITY=10
+}
+
+sc_load_config() {
+    sc_set_defaults
+    if [ -f "$CONFIG_FILE" ]; then
+        . "$CONFIG_FILE" 2>/dev/null || true
+    fi
+    sc_sanitize_config
+}
+
+sc_write_config() {
+    [ -d "$DATA_DIR" ] || { ERR_MSG="数据目录不存在"; return 1; }
+    _tmp="$CONFIG_FILE.tmp.$$"
+    {
+        printf '# SwapLoom configuration\n'
+        printf 'AUTO_APPLY=%s\n' "$AUTO_APPLY"
+        printf 'SWAPPINESS=%s\n' "$SWAPPINESS"
+        printf 'ZRAM_ENABLED=%s\n' "$ZRAM_ENABLED"
+        printf 'ZRAM_DEV=%s\n' "$ZRAM_DEV"
+        printf 'ZRAM_SIZE_MB=%s\n' "$ZRAM_SIZE_MB"
+        printf 'ZRAM_ALGO=%s\n' "$ZRAM_ALGO"
+        printf 'ZRAM_PRIORITY=%s\n' "$ZRAM_PRIORITY"
+        printf 'ZRAM_MEM_LIMIT_MB=%s\n' "$ZRAM_MEM_LIMIT_MB"
+        printf 'LOOP_ENABLED=%s\n' "$LOOP_ENABLED"
+        printf 'LOOP_SIZE_MB=%s\n' "$LOOP_SIZE_MB"
+        printf 'LOOP_PRIORITY=%s\n' "$LOOP_PRIORITY"
+    } > "$_tmp" 2>/dev/null || { rm -f "$_tmp"; ERR_MSG="写入配置失败"; return 1; }
+    chmod 600 "$_tmp" 2>/dev/null || true
+    mv -f "$_tmp" "$CONFIG_FILE" 2>/dev/null || { rm -f "$_tmp"; ERR_MSG="保存配置失败"; return 1; }
+    return 0
+}
+
+sc_ensure_config() {
+    if [ -f "$CONFIG_FILE" ]; then
+        sc_load_config
+        return 0
+    fi
+    sc_load_config
+    sc_write_config || return 1
+    sc_log "已创建默认配置：ZRAM ${ZRAM_SIZE_MB}MB/${ZRAM_ALGO} (启用=${ZRAM_ENABLED})，Loop Swap ${LOOP_SIZE_MB}MB (启用=${LOOP_ENABLED})"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# /proc/swaps and zram helpers
+# ---------------------------------------------------------------------------
+
+sc_swap_field_by_base() {
+    awk -v key="$1" -v f="$2" 'NR > 1 { n=split($1,a,"/"); if ($1==key || a[n]==key) { print $f; exit } }' /proc/swaps 2>/dev/null
+}
+
+sc_swap_field_exact() {
+    awk -v key="$1" -v f="$2" 'NR > 1 && $1==key { print $f; exit }' /proc/swaps 2>/dev/null
+}
+
+sc_zram_exists() {
+    [ -d "/sys/block/zram$1" ] && [ -e "/sys/block/zram$1/disksize" ]
+}
+
+sc_zram_node() {
+    if [ -e "/dev/block/zram$1" ]; then
+        printf '/dev/block/zram%s\n' "$1"
+    elif [ -e "/dev/zram$1" ]; then
+        printf '/dev/zram%s\n' "$1"
+    else
+        printf '/dev/block/zram%s\n' "$1"
+    fi
+}
+
+sc_zram_disksize() {
+    _v=$(cat "/sys/block/zram$1/disksize" 2>/dev/null)
+    case "$_v" in ''|*[!0-9]*) _v=0 ;; esac
+    printf '%s\n' "$_v"
+}
+
+# Some vendor kernels expose mem_limit as write-only (0200), where [ -r ] still
+# succeeds for root but cat fails; mm_stat field 4 reports the same limit.
+sc_zram_mem_limit() {
+    _sys="/sys/block/zram$1"
+    _v=$(cat "$_sys/mem_limit" 2>/dev/null)
+    if ! _v=$(sc_uint_norm "$_v" 2>/dev/null); then
+        _v=$(awk 'NR==1 { print $4; exit }' "$_sys/mm_stat" 2>/dev/null)
+        _v=$(sc_uint_norm "$_v" 2>/dev/null) || _v=0
+    fi
+    printf '%s\n' "$_v"
+}
+
+# Parse comp_algorithm with plain shell + tr: BusyBox awk and Toybox awk
+# disagree on bracket escapes such as /[\[\]]/.
+sc_zram_current_algo() {
+    _f="/sys/block/zram$1/comp_algorithm"
+    [ -r "$_f" ] || return 0
+    case "$-" in *f*) _nglob=1 ;; *) _nglob=0; set -f ;; esac
+    for _s in $(cat "$_f" 2>/dev/null); do
+        case "$_s" in
+            \[*\])
+                _s=${_s#\[}
+                printf '%s\n' "${_s%\]}"
+                break
+                ;;
+        esac
+    done
+    [ "$_nglob" = "1" ] || set +f
+    return 0
+}
+
+sc_zram_algo_list() {
+    _f="/sys/block/zram$1/comp_algorithm"
+    [ -r "$_f" ] || return 0
+    _out=""
+    case "$-" in *f*) _nglob=1 ;; *) _nglob=0; set -f ;; esac
+    for _s in $(sc_run_tool tr -d '[]' < "$_f" 2>/dev/null); do
+        _out="${_out}${_out:+|}$_s"
+    done
+    [ "$_nglob" = "1" ] || set +f
+    [ -n "$_out" ] && printf '%s\n' "$_out"
+    return 0
+}
+
+sc_zram_algo_supported() {
+    _f="/sys/block/zram$1/comp_algorithm"
+    [ -r "$_f" ] || return 1
+    _ret=1
+    case "$-" in *f*) _nglob=1 ;; *) _nglob=0; set -f ;; esac
+    for _s in $(sc_run_tool tr -d '[]' < "$_f" 2>/dev/null); do
+        if [ "$_s" = "$2" ]; then _ret=0; break; fi
+    done
+    [ "$_nglob" = "1" ] || set +f
+    return $_ret
+}
+
+sc_wait_for_path() {
+    _path=$1
+    _kind=${2:-e}
+    _i=0
+    while [ "$_i" -lt 20 ]; do
+        if [ "$_kind" = "b" ]; then [ -b "$_path" ] && return 0; else [ -e "$_path" ] && return 0; fi
+        sleep 0.1 2>/dev/null || sleep 1
+        _i=$((_i + 1))
+    done
+    return 1
+}
+
+# Reset zram while preserving the device number. Falls back to hotplug on old kernels.
+sc_zram_reset() {
+    _dev=$1
+    _sys="/sys/block/zram$_dev"
+    [ -d "$_sys" ] || return 0
+
+    if [ -e "$_sys/reset" ]; then
+        # Write-only attribute: some kernels return an odd errno even when the
+        # reset took effect, so rely on the disksize read-back below.
+        echo 1 > "$_sys/reset" 2>/dev/null || true
+        if [ "$(sc_zram_disksize "$_dev")" = "0" ]; then return 0; fi
+    fi
+
+    _hr=/sys/class/zram-control/hot_remove
+    _ha=/sys/class/zram-control/hot_add
+    if [ -e "$_hr" ] && [ -e "$_ha" ]; then
+        printf '%s\n' "$_dev" > "$_hr" 2>>"$LOG_FILE"
+        _i=0
+        while [ -d "$_sys" ] && [ "$_i" -lt 20 ]; do sleep 0.1 2>/dev/null || sleep 1; _i=$((_i + 1)); done
+        _new=$(cat "$_ha" 2>>"$LOG_FILE")
+        _new=$(sc_uint_norm "$_new") || _new=""
+        if [ "$_new" = "$_dev" ] && sc_wait_for_path "$_sys/disksize"; then
+            return 0
+        fi
+        ERR_MSG="重置 zram$_dev 失败（hot_add 返回 ${_new:-空}）"
+        return 1
+    fi
+    ERR_MSG="内核不支持重置 zram$_dev（缺少 reset 且无 zram-control）"
+    return 1
+}
+
+# Stop and reset one zram device: swapoff -> reset. Keeps the device node for later use.
+sc_zram_release_core() {
+    _dev=$1
+    if ! sc_zram_exists "$_dev"; then
+        RESULT_NOTE="zram$_dev 不存在，无需释放"
+        return 0
+    fi
+    _node=$(sc_zram_node "$_dev")
+
+    if [ -n "$(sc_swap_field_by_base "zram$_dev" 3)" ]; then
+        _out=$(sc_run_tool swapoff "$_node" 2>&1)
+        _rc=$?
+        [ -n "$_out" ] && sc_log "swapoff $_node: $_out"
+        if [ "$_rc" -ne 0 ]; then
+            ERR_MSG="释放 zram$_dev 失败（内存可能不足），当前 swap 保持不变"
+            return 1
+        fi
+        if [ -n "$(sc_swap_field_by_base "zram$_dev" 3)" ]; then
+            ERR_MSG="swapoff 后 zram$_dev 仍处于 swap 中"
+            return 1
+        fi
+    fi
+
+    if [ "$(sc_zram_disksize "$_dev")" != "0" ]; then
+        sc_zram_reset "$_dev" || return 1
+        [ ! -d "/sys/block/zram$_dev" ] || [ "$(sc_zram_disksize "$_dev")" = "0" ] || { ERR_MSG="重置 zram$_dev 失败"; return 1; }
+    fi
+    RESULT_NOTE="已释放 zram$_dev：数据已换回内存，设备已重置"
+    return 0
+}
+
+# $1 dev, $2 size_mb, $3 algo, $4 priority, $5 mem_limit_mb, $6 enabled
+sc_zram_apply_core() {
+    _dev=$1
+    _size_mb=$2
+    _algo=$3
+    _prio=$4
+    _ml_mb=$5
+    _enabled=$6
+
+    if [ "$_enabled" != "1" ]; then
+        sc_zram_release_core "$_dev" || return 1
+        RESULT_NOTE="ZRAM 已停用并释放"
+        return 0
+    fi
+
+    if ! sc_zram_exists "$_dev"; then
+        _ha=/sys/class/zram-control/hot_add
+        if [ -e "$_ha" ]; then
+            _new=$(cat "$_ha" 2>>"$LOG_FILE")
+            _new=$(sc_uint_norm "$_new") || _new=""
+            if [ "$_new" != "$_dev" ]; then
+                ERR_MSG="动态创建的 zram 编号为 ${_new:-空}，与目标 zram$_dev 不一致"
+                return 1
+            fi
+            sc_wait_for_path "/sys/block/zram$_dev/disksize" || { ERR_MSG="zram$_dev 创建后未出现在 sysfs"; return 1; }
+        else
+            ERR_MSG="未找到 zram$_dev，且内核不支持 zram hot_add"
+            return 1
+        fi
+    fi
+
+    _sys="/sys/block/zram$_dev"
+    _node=$(sc_zram_node "$_dev")
+    _want_bytes=$(sc_mb_to_bytes "$_size_mb")
+    _want_ml=$(sc_mb_to_bytes "$_ml_mb")
+
+    if [ "$_ml_mb" -gt 0 ] && [ ! -e "$_sys/mem_limit" ]; then
+        ERR_MSG="内核的 zram$_dev 不支持 mem_limit"
+        return 1
+    fi
+    if ! sc_zram_algo_supported "$_dev" "$_algo"; then
+        ERR_MSG="zram$_dev 不支持算法 $_algo（可用: $(sc_zram_algo_list "$_dev")）"
+        return 1
+    fi
+
+    # Idempotence: skip swapoff/reset when everything already matches.
+    _active_sz=$(sc_swap_field_by_base "zram$_dev" 3)
+    if [ -n "$_active_sz" ] && [ "$(sc_zram_disksize "$_dev")" = "$_want_bytes" ]; then
+        _ok=1
+        [ "$(sc_zram_current_algo "$_dev")" = "$_algo" ] || _ok=0
+        [ "$(sc_swap_field_by_base "zram$_dev" 5)" = "$_prio" ] || _ok=0
+        if [ "$_ok" = "1" ] && [ -e "$_sys/mem_limit" ]; then
+            _cur_ml=$(sc_zram_mem_limit "$_dev")
+            [ "$_cur_ml" = "$_want_ml" ] || _ok=0
+        fi
+        if [ "$_ok" = "1" ]; then
+            RESULT_NOTE="ZRAM 已处于目标配置，无需重复应用"
+            return 0
+        fi
+    fi
+
+    # Any change requires a clean device.
+    if [ -n "$(sc_swap_field_by_base "zram$_dev" 3)" ] || [ "$(sc_zram_disksize "$_dev")" != "0" ]; then
+        sc_zram_release_core "$_dev" || return 1
+        if ! sc_zram_exists "$_dev"; then
+            _ha=/sys/class/zram-control/hot_add
+            if [ -e "$_ha" ]; then
+                _new=$(cat "$_ha" 2>>"$LOG_FILE")
+                _new=$(sc_uint_norm "$_new") || _new=""
+                sc_wait_for_path "/sys/block/zram$_dev/disksize" || {
+                    ERR_MSG="无法重新创建 zram$_dev（hot_add 返回 ${_new:-空}）"
+                    return 1
+                }
+            else
+                ERR_MSG="zram$_dev 在重置后消失，无法重新创建"
+                return 1
+            fi
+        fi
+        _sys="/sys/block/zram$_dev"
+        _node=$(sc_zram_node "$_dev")
+    fi
+
+    # 1. compression algorithm
+    _out=$(printf '%s\n' "$_algo" > "$_sys/comp_algorithm" 2>&1)
+    [ -n "$_out" ] && sc_log "设置 zram$_dev comp_algorithm: $_out"
+    if [ "$(sc_zram_current_algo "$_dev")" != "$_algo" ]; then
+        ERR_MSG="设置 zram$_dev 压缩算法失败（当前: $(sc_zram_current_algo "$_dev")，目标: $_algo）"
+        return 1
+    fi
+
+    # 2. optional memory limit (0 clears it; sysfs node may be write-only)
+    if [ -e "$_sys/mem_limit" ]; then
+        _rc=0
+        # Use echo: on some kernels printf(1)/builtin reports EINVAL here even
+        # though the sysfs store succeeded.
+        _out=$( { echo "$_want_ml" > "$_sys/mem_limit"; } 2>&1 ) || _rc=$?
+        [ -n "$_out" ] && sc_log "设置 zram$_dev mem_limit: $_out"
+        if [ "$_rc" -ne 0 ]; then
+            ERR_MSG="设置 zram$_dev mem_limit 失败: $(sc_oneline "$_out")"
+            return 1
+        fi
+        _cur_ml=$(sc_zram_mem_limit "$_dev")
+        if [ "$_cur_ml" != "$_want_ml" ]; then
+            ERR_MSG="设置 zram$_dev mem_limit 失败（期望 $_want_ml，实际 $_cur_ml）"
+            return 1
+        fi
+    fi
+
+    # 3. disksize
+    _out=$(printf '%s\n' "$_want_bytes" > "$_sys/disksize" 2>&1)
+    [ -n "$_out" ] && sc_log "设置 zram$_dev disksize: $_out"
+    _ds=$(sc_zram_disksize "$_dev")
+    if [ "$_ds" != "$_want_bytes" ]; then
+        ERR_MSG="设置 zram$_dev disksize 失败（期望 $_want_bytes，实际 ${_ds:-0}）"
+        return 1
+    fi
+    sc_wait_for_path "$_node" b || { ERR_MSG="找不到 zram 块设备 $_node"; sc_zram_release_core "$_dev" >/dev/null 2>&1; return 1; }
+
+    # 4. filesystem signature
+    _out=$(sc_run_tool mkswap "$_node" 2>&1)
+    _rc=$?
+    [ -n "$_out" ] && sc_log "mkswap $_node: $_out"
+    if [ "$_rc" -ne 0 ]; then
+        ERR_MSG="mkswap $_node 失败: $(sc_oneline "$_out")"
+        return 1
+    fi
+
+    # 5. activate
+    _out=$(sc_run_tool swapon -p "$_prio" "$_node" 2>&1)
+    _rc=$?
+    [ -n "$_out" ] && sc_log "swapon $_node: $_out"
+    if [ "$_rc" -ne 0 ]; then
+        ERR_MSG="swapon $_node 失败: $(sc_oneline "$_out")"
+        return 1
+    fi
+    if [ -z "$(sc_swap_field_by_base "zram$_dev" 3)" ]; then
+        ERR_MSG="swapon 后 /proc/swaps 中未出现 zram$_dev"
+        return 1
+    fi
+
+    _aprio=$(sc_swap_field_by_base "zram$_dev" 5)
+    if [ "$_aprio" != "$_prio" ]; then
+        RESULT_NOTE="ZRAM 已启用：${_size_mb} MB / ${_algo}（当前优先级 $_aprio，目标 $_prio）"
+    else
+        RESULT_NOTE="ZRAM 已启用：${_size_mb} MB / ${_algo} / 优先级 ${_prio}"
+    fi
+    return 0
+}
+
+sc_zram_compact_core() {
+    _dev=$1
+    if ! sc_zram_exists "$_dev"; then ERR_MSG="zram$_dev 不存在"; return 1; fi
+    _sys="/sys/block/zram$_dev"
+    if [ "$(sc_zram_disksize "$_dev")" = "0" ]; then ERR_MSG="zram$_dev 尚未初始化，请先启用"; return 1; fi
+    if [ ! -e "$_sys/compact" ]; then ERR_MSG="当前内核不支持 zram 手动压缩（缺少 compact）"; return 1; fi
+    _out=$(printf '1\n' > "$_sys/compact" 2>&1)
+    _rc=$?
+    [ -n "$_out" ] && sc_log "zram$_dev compact: $_out"
+    if [ "$_rc" -ne 0 ]; then ERR_MSG="触发 zram$_dev 压缩失败: $(sc_oneline "$_out")"; return 1; fi
+    RESULT_NOTE="已触发 ZRAM 压缩整理（compact）"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Loop swap helpers
+# ---------------------------------------------------------------------------
+
+sc_loop_name_from_path() {
+    printf '%s\n' "${1##*/}"
+}
+
+sc_loop_node_from_name() {
+    _n=$1
+    if [ -e "/dev/block/$_n" ]; then printf '/dev/block/%s\n' "$_n"
+    elif [ -e "/dev/$_n" ]; then printf '/dev/%s\n' "$_n"
+    else printf '/dev/block/%s\n' "$_n"
+    fi
+}
+
+sc_loop_backing() {
+    _n=${1##*/}
+    _f="/sys/block/$_n/loop/backing_file"
+    [ -r "$_f" ] && cat "$_f" 2>/dev/null
+    return 0
+}
+
+sc_load_state() {
+    STATE_LOOP_DEV=""
+    STATE_LOOP_SIZE_MB=""
+    STATE_LOOP_PRIORITY=""
+    STATE_LOOP_MODE=""
+    if [ -f "$STATE_FILE" ]; then . "$STATE_FILE" 2>/dev/null || true; fi
+}
+
+sc_write_state() {
+    _dev=$1
+    _size=$2
+    _prio=$3
+    _mode=$4
+    _tmp="$STATE_FILE.tmp.$$"
+    {
+        printf 'STATE_LOOP_DEV=%s\n' "$_dev"
+        printf 'STATE_LOOP_SIZE_MB=%s\n' "$_size"
+        printf 'STATE_LOOP_PRIORITY=%s\n' "$_prio"
+        printf 'STATE_LOOP_MODE=%s\n' "$_mode"
+    } > "$_tmp" 2>/dev/null && chmod 600 "$_tmp" 2>/dev/null && mv -f "$_tmp" "$STATE_FILE" 2>/dev/null
+    _rc=$?
+    if [ "$_rc" -ne 0 ]; then rm -f "$_tmp"; return 1; fi
+    return 0
+}
+
+sc_clear_state() {
+    rm -f "$STATE_FILE" 2>/dev/null || true
+}
+
+sc_find_attached_loop() {
+    _file=$1
+    sc_load_state
+    if [ -n "$STATE_LOOP_DEV" ]; then
+        _b=$(sc_loop_backing "$STATE_LOOP_DEV")
+        if [ "$_b" = "$_file" ]; then
+            sc_loop_node_from_name "${STATE_LOOP_DEV##*/}"
+            return 0
+        fi
+    fi
+    for _bf in /sys/block/loop[0-9]*/loop/backing_file; do
+        [ -r "$_bf" ] || continue
+        _b=$(cat "$_bf" 2>/dev/null)
+        if [ "$_b" = "$_file" ]; then
+            _n=${_bf#/sys/block/}
+            _n=${_n%%/*}
+            sc_loop_node_from_name "$_n"
+            return 0
+        fi
+    done
+    return 1
+}
+
+sc_file_size() {
+    [ -f "$1" ] || return 1
+    _s=$(sc_run_tool stat -c %s "$1" 2>/dev/null)
+    case "$_s" in
+        ''|*[!0-9]*) _s=$(sc_run_tool ls -ln "$1" 2>/dev/null | awk '{print $5; exit}') ;;
+    esac
+    case "$_s" in ''|*[!0-9]*) return 1 ;; esac
+    printf '%s\n' "$_s"
+}
+
+sc_create_swapfile() {
+    _file=$1
+    _size_mb=$2
+    _bytes=$3
+    _tmp="$_file.tmp.$$"
+    rm -f "$_tmp" 2>/dev/null || true
+
+    _ok=0
+    if sc_has_tool fallocate; then
+        _out=$(sc_run_tool fallocate -l "$_bytes" "$_tmp" 2>&1)
+        _rc=$?
+        [ -n "$_out" ] && sc_log "fallocate: $_out"
+        if [ "$_rc" -eq 0 ]; then
+            _s=$(sc_file_size "$_tmp" 2>/dev/null) || _s=""
+            [ "$_s" = "$_bytes" ] && _ok=1
+        fi
+    fi
+
+    if [ "$_ok" != "1" ]; then
+        rm -f "$_tmp" 2>/dev/null || true
+        sc_log "fallocate 未生效，改用 dd 写入 ${_size_mb} MB 零数据"
+        _out=$(sc_run_tool dd if=/dev/zero of="$_tmp" bs=1048576 count="$_size_mb" conv=fsync 2>&1)
+        _rc=$?
+        [ -n "$_out" ] && sc_log "dd: $(_out=$(printf '%s' "$_out" | tail -n 1); sc_oneline "$_out")"
+        if [ "$_rc" -ne 0 ]; then
+            rm -f "$_tmp" 2>/dev/null || true
+            ERR_MSG="创建交换文件失败: $(sc_oneline "$_out")"
+            return 1
+        fi
+        _s=$(sc_file_size "$_tmp" 2>/dev/null) || _s=""
+        if [ "$_s" != "$_bytes" ]; then
+            rm -f "$_tmp" 2>/dev/null || true
+            ERR_MSG="交换文件大小异常（期望 $_bytes，实际 ${_s:-未知}）"
+            return 1
+        fi
+    fi
+
+    chmod 600 "$_tmp" 2>/dev/null || true
+    mv -f "$_tmp" "$_file" 2>/dev/null || { rm -f "$_tmp"; ERR_MSG="无法写入交换文件 $_file"; return 1; }
+    return 0
+}
+
+# Attach $1 to a free loop device. Echoes the loop node on success.
+sc_loop_attach_file() {
+    _file=$1
+
+    # Preferred: let losetup allocate a free loop through loop-control.
+    _try=0
+    while [ "$_try" -lt 3 ]; do
+        _cand=$(sc_run_tool losetup -f 2>>"$LOG_FILE")
+        _rc=$?
+        [ "$_rc" -eq 0 ] || break
+        _cand=$(printf '%s\n' "$_cand" | awk 'NF {print $1; exit}')
+        [ -n "$_cand" ] || break
+        _base=${_cand##*/}
+        case "$_base" in loop[0-9]*) ;; *) break ;; esac
+        _node=$(sc_loop_node_from_name "$_base")
+        sc_wait_for_path "$_node" b || _node=$_cand
+        [ -b "$_node" ] || { _try=$((_try + 1)); continue; }
+        [ -z "$(sc_loop_backing "$_node")" ] || { _try=$((_try + 1)); continue; }
+        _out=$(sc_run_tool losetup "$_node" "$_file" 2>&1)
+        _rc=$?
+        [ -n "$_out" ] && sc_log "losetup $_node: $_out"
+        if [ "$_rc" -eq 0 ] && [ "$(sc_loop_backing "$_node")" = "$_file" ]; then
+            printf '%s\n' "$_node"
+            return 0
+        fi
+        _try=$((_try + 1))
+    done
+
+    # Fallback: scan existing, unused loop devices.
+    _tried=0
+    for _sd in /sys/block/loop[0-9]*; do
+        [ -d "$_sd" ] || continue
+        _n=${_sd##*/}
+        _node=$(sc_loop_node_from_name "$_n")
+        [ -b "$_node" ] || continue
+        [ -z "$(sc_loop_backing "$_node")" ] || continue
+        _tried=$((_tried + 1))
+        [ "$_tried" -le 32 ] || break
+        _out=$(sc_run_tool losetup "$_node" "$_file" 2>&1)
+        _rc=$?
+        [ -n "$_out" ] && sc_log "losetup $_node: $_out"
+        if [ "$_rc" -eq 0 ] && [ "$(sc_loop_backing "$_node")" = "$_file" ]; then
+            printf '%s\n' "$_node"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Stop and detach our loop swap. Direct file swap is also released. Keeps swapfile.
+sc_loop_stop_core() {
+    _file="$LOOP_FILE"
+    _loopdev=$(sc_find_attached_loop "$_file") || _loopdev=""
+
+    if [ -n "$_loopdev" ] && [ -n "$(sc_swap_field_by_base "${_loopdev##*/}" 3)" ]; then
+        _out=$(sc_run_tool swapoff "$_loopdev" 2>&1)
+        _rc=$?
+        [ -n "$_out" ] && sc_log "swapoff $_loopdev: $_out"
+        if [ "$_rc" -ne 0 ]; then
+            ERR_MSG="停用 Loop Swap 失败: $(sc_oneline "$_out")"
+            return 1
+        fi
+        if [ -n "$(sc_swap_field_by_base "${_loopdev##*/}" 3)" ]; then
+            ERR_MSG="swapoff 后 $_loopdev 仍处于 swap 中"
+            return 1
+        fi
+    fi
+
+    if [ -n "$(sc_swap_field_exact "$_file" 3)" ]; then
+        _out=$(sc_run_tool swapoff "$_file" 2>&1)
+        _rc=$?
+        [ -n "$_out" ] && sc_log "swapoff $_file: $_out"
+        if [ "$_rc" -ne 0 ]; then
+            ERR_MSG="停用直接文件 Swap 失败: $(sc_oneline "$_out")"
+            return 1
+        fi
+        if [ -n "$(sc_swap_field_exact "$_file" 3)" ]; then
+            ERR_MSG="swapoff 后 $_file 仍处于 swap 中"
+            return 1
+        fi
+    fi
+
+    if [ -n "$_loopdev" ]; then
+        _b=$(sc_loop_backing "$_loopdev")
+        if [ "$_b" = "$_file" ]; then
+            _out=$(sc_run_tool losetup -d "$_loopdev" 2>&1)
+            _rc=$?
+            [ -n "$_out" ] && sc_log "losetup -d $_loopdev: $_out"
+            if [ "$_rc" -ne 0 ]; then
+                ERR_MSG="分离 loop 设备 $_loopdev 失败: $(sc_oneline "$_out")"
+                return 1
+            fi
+            _i=0
+            while [ "$(sc_loop_backing "$_loopdev")" = "$_file" ] && [ "$_i" -lt 10 ]; do
+                sleep 0.1 2>/dev/null || sleep 1
+                _i=$((_i + 1))
+            done
+            if [ "$(sc_loop_backing "$_loopdev")" = "$_file" ]; then
+                ERR_MSG="loop 设备 $_loopdev 分离后仍被占用"
+                return 1
+            fi
+        fi
+    fi
+
+    sc_clear_state
+    RESULT_NOTE="已释放 Swap 并分离 loop 设备"
+    return 0
+}
+
+# $1 size_mb, $2 priority, $3 enabled
+sc_loop_apply_core() {
+    _size_mb=$1
+    _prio=$2
+    _enabled=$3
+    _file="$LOOP_FILE"
+
+    if [ "$_enabled" != "1" ]; then
+        sc_loop_stop_core || return 1
+        RESULT_NOTE="Loop Swap 已停用并分离（交换文件保留）"
+        return 0
+    fi
+
+    _want_bytes=$(sc_mb_to_bytes "$_size_mb")
+    _loopdev=$(sc_find_attached_loop "$_file") || _loopdev=""
+
+    if [ -n "$_loopdev" ]; then
+        _cur_active=$(sc_swap_field_by_base "${_loopdev##*/}" 3)
+        _cur_prio=$(sc_swap_field_by_base "${_loopdev##*/}" 5)
+    else
+        _cur_active=$(sc_swap_field_exact "$_file" 3)
+        _cur_prio=$(sc_swap_field_exact "$_file" 5)
+    fi
+
+    if [ -n "$_cur_active" ]; then
+        _cur_bytes=$(sc_file_size "$_file" 2>/dev/null) || _cur_bytes=""
+        if [ "$_cur_bytes" = "$_want_bytes" ] && [ "$_cur_prio" = "$_prio" ]; then
+            if [ -n "$_loopdev" ]; then
+                sc_write_state "$_loopdev" "$_size_mb" "$_prio" loop || true
+            else
+                sc_write_state "" "$_size_mb" "$_prio" direct || true
+            fi
+            RESULT_NOTE="Swap 已处于目标配置，无需重复应用"
+            return 0
+        fi
+        sc_loop_stop_core || return 1
+    fi
+
+    # A stale association without swap must also be detached before reuse.
+    _stale=$(sc_find_attached_loop "$_file") || _stale=""
+    if [ -n "$_stale" ]; then
+        sc_loop_stop_core || return 1
+    fi
+
+    _filesize=$(sc_file_size "$_file" 2>/dev/null) || _filesize=""
+    if [ -n "$_filesize" ] && [ "$_filesize" != "$_want_bytes" ]; then
+        rm -f "$_file" 2>>"$LOG_FILE" || { ERR_MSG="无法删除旧的交换文件 $_file"; return 1; }
+        _filesize=""
+    fi
+
+    if [ -z "$_filesize" ]; then
+        _avail_kb=$(sc_data_avail_kb)
+        _need_kb=$((_size_mb * 1024 + 262144))
+        if [ "$_avail_kb" -lt "$_need_kb" ]; then
+            ERR_MSG="存储空间不足：需要 ${_size_mb}MB 并保留 256MB 余量，当前可用 $((_avail_kb / 1024))MB"
+            return 1
+        fi
+        sc_log "创建交换文件 $_file（${_size_mb}MB）"
+        sc_create_swapfile "$_file" "$_size_mb" "$_want_bytes" || return 1
+    fi
+
+    _filesize=$(sc_file_size "$_file" 2>/dev/null) || _filesize=""
+    if [ "$_filesize" != "$_want_bytes" ]; then
+        ERR_MSG="交换文件大小不符合预期（期望 $_want_bytes，实际 ${_filesize:-未知}）"
+        return 1
+    fi
+
+    # Primary path: loop mapping.
+    _loopdev=$(sc_loop_attach_file "$_file") || _loopdev=""
+    if [ -n "$_loopdev" ]; then
+        _out=$(sc_run_tool mkswap "$_loopdev" 2>&1)
+        _rc=$?
+        [ -n "$_out" ] && sc_log "mkswap $_loopdev: $_out"
+        if [ "$_rc" -ne 0 ]; then
+            sc_run_tool losetup -d "$_loopdev" >/dev/null 2>&1 || true
+            ERR_MSG="mkswap $_loopdev 失败: $(sc_oneline "$_out")"
+            return 1
+        fi
+        _out=$(sc_run_tool swapon -p "$_prio" "$_loopdev" 2>&1)
+        _rc=$?
+        [ -n "$_out" ] && sc_log "swapon $_loopdev: $_out"
+        if [ "$_rc" -ne 0 ]; then
+            sc_run_tool losetup -d "$_loopdev" >/dev/null 2>&1 || true
+            ERR_MSG="在 Loop 设备上启用 Swap 失败: $(sc_oneline "$_out")"
+            return 1
+        fi
+        _cur_active=$(sc_swap_field_by_base "${_loopdev##*/}" 3)
+        if [ -z "$_cur_active" ]; then
+            ERR_MSG="swapon 后 /proc/swaps 中未出现 $_loopdev"
+            return 1
+        fi
+        _actual_prio=$(sc_swap_field_by_base "${_loopdev##*/}" 5)
+        sc_write_state "$_loopdev" "$_size_mb" "$_prio" loop || true
+        if [ "$_actual_prio" = "$_prio" ]; then
+            RESULT_NOTE="Loop Swap 已启用：${_size_mb}MB @ ${_loopdev}（优先级 ${_prio}）"
+        else
+            RESULT_NOTE="Loop Swap 已启用：${_size_mb}MB @ ${_loopdev}（当前优先级 ${_actual_prio}，目标 ${_prio}）"
+        fi
+        return 0
+    fi
+
+    # Last resort: direct swapfile, only when loop allocation failed.
+    sc_log "Loop 映射不可用，尝试直接文件 swapon"
+    _out=$(sc_run_tool swapon -p "$_prio" "$_file" 2>&1)
+    _rc=$?
+    [ -n "$_out" ] && sc_log "swapon $_file: $_out"
+    if [ "$_rc" -ne 0 ]; then
+        ERR_MSG="无法启用 Swap：Loop 映射失败，直接文件回退也失败（$(sc_oneline "$_out")）"
+        return 1
+    fi
+    _cur_active=$(sc_swap_field_exact "$_file" 3)
+    if [ -z "$_cur_active" ]; then
+        ERR_MSG="swapon 后 /proc/swaps 中未出现 $_file"
+        return 1
+    fi
+    sc_write_state "" "$_size_mb" "$_prio" direct || true
+    RESULT_NOTE="Loop 不可用，Swap 已回退为直接文件模式（优先级 ${_prio}）"
+    return 0
+}
+
+sc_loop_purge_core() {
+    sc_loop_stop_core || return 1
+    rm -f "$LOOP_FILE" 2>>"$LOG_FILE" || { ERR_MSG="无法删除交换文件 $LOOP_FILE"; return 1; }
+    # Clean temporary files that may be left by interrupted allocations.
+    for _f in "$LOOP_FILE".tmp.*; do
+        [ -e "$_f" ] && rm -f "$_f" 2>/dev/null
+    done
+    RESULT_NOTE="已删除交换文件并停用 Loop Swap"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Output helpers
+# ---------------------------------------------------------------------------
+
+kv() {
+    printf '%s=%s\n' "$1" "$2"
+}
+
+emit_ok() {
+    printf 'ok=1\n'
+    printf 'message=%s\n' "$(sc_oneline "$1")"
+    shift
+    [ $# -gt 0 ] && printf '%s\n' "$@"
+    return 0
+}
+
+emit_err() {
+    printf 'ok=0\n'
+    printf 'message=%s\n' "$(sc_oneline "$1")"
+    return 1
+}
+
+sc_write_boot_status() {
+    _tmp="$BOOT_STATUS_FILE.tmp.$$"
+    printf '%s\n' "$(sc_oneline "$1")" > "$_tmp" 2>/dev/null && mv -f "$_tmp" "$BOOT_STATUS_FILE" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
+}
+
+# ---------------------------------------------------------------------------
+# API implementation
+# ---------------------------------------------------------------------------
+
+api_status() {
+    _mi=$(sc_meminfo_tuple)
+    set -- $_mi
+    _mem_total_kb=${1:-0}; _mem_avail_kb=${2:-0}; _mem_free_kb=${3:-0}
+    _swap_total_kb=${4:-0}; _swap_free_kb=${5:-0}; _swap_cached_kb=${6:-0}
+
+    _version=$(awk -F= '$1=="version" { print substr($0, index($0,"=")+1); exit }' "$MODDIR/module.prop" 2>/dev/null)
+    _version_code=$(awk -F= '$1=="versionCode" { print $2; exit }' "$MODDIR/module.prop" 2>/dev/null)
+    [ -n "$_version" ] || _version="unknown"
+    [ -n "$_version_code" ] || _version_code=0
+
+    if [ -d /data/adb/ap ] || [ -n "${APATCH:-}" ]; then _framework="APatch"
+    elif [ -d /data/adb/ksu ] || [ -n "${KSU:-}" ]; then _framework="KernelSU"
+    elif [ -d /data/adb/magisk ]; then _framework="Magisk"
+    else _framework="Unknown"
+    fi
+
+    _android="unknown"
+    if _gp=$(sc_find_tool getprop 2>/dev/null); then
+        _android=$("$_gp" ro.build.version.release 2>/dev/null)
+        [ -n "$_android" ] || _android="unknown"
+    fi
+    _device=$(uname -m 2>/dev/null)
+    _device_name="unknown"
+    if _gp=$(sc_find_tool getprop 2>/dev/null); then
+        _device_name=$("$_gp" ro.product.model 2>/dev/null)
+        [ -n "$_device_name" ] || _device_name="unknown"
+    fi
+    _uid=$(id -u)
+    _swappiness_now=$(cat /proc/sys/vm/swappiness 2>/dev/null | tr -d ' \r\n')
+    case "$_swappiness_now" in ''|*[!0-9]*) _swappiness_now=-1 ;; esac
+
+    _cap_zram=0
+    if sc_zram_exists 0 || [ -e /sys/class/zram-control/hot_add ]; then _cap_zram=1; fi
+    _cap_zram_control=0
+    [ -e /sys/class/zram-control/hot_add ] && _cap_zram_control=1
+    _sys_cfg="/sys/block/zram$ZRAM_DEV"
+    _cap_compact=0; [ -e "$_sys_cfg/compact" ] && _cap_compact=1
+    _cap_mem_limit=0; [ -e "$_sys_cfg/mem_limit" ] && _cap_mem_limit=1
+    _cap_loop=0; sc_has_tool losetup && _cap_loop=1
+
+    _devs=""
+    for _d in /sys/block/zram[0-9]*; do
+        [ -d "$_d" ] || continue
+        _n=${_d##*/}
+        [ -e "$_d/disksize" ] || continue
+        _devs="${_devs}${_devs:+|}$_n"
+    done
+
+    _zexists=0; sc_zram_exists "$ZRAM_DEV" && _zexists=1
+    _znode=$(sc_zram_node "$ZRAM_DEV")
+    _zds=0; _zalgo=""; _zalgos=""; _zswap_total=""; _zswap_used=""; _zswap_prio=""
+    _orig=0; _compr=0; _memused=0; _memlim=0; _memmax=0; _same=0; _compacted=0; _backing="none"
+    if [ "$_zexists" = "1" ]; then
+        _zds=$(sc_zram_disksize "$ZRAM_DEV")
+        _zalgo=$(sc_zram_current_algo "$ZRAM_DEV")
+        _zalgos=$(sc_zram_algo_list "$ZRAM_DEV")
+        _zswap_total=$(sc_swap_field_by_base "zram$ZRAM_DEV" 3)
+        _zswap_used=$(sc_swap_field_by_base "zram$ZRAM_DEV" 4)
+        _zswap_prio=$(sc_swap_field_by_base "zram$ZRAM_DEV" 5)
+        [ -n "$_zswap_total" ] || _zswap_total=0
+        [ -n "$_zswap_used" ] || _zswap_used=0
+        [ -n "$_zswap_prio" ] || _zswap_prio=-1
+        _bf="$_sys_cfg/mm_stat"
+        if [ -r "$_bf" ]; then
+            _mms=$(awk 'NR==1 { for (i=1;i<=8;i++) printf "%s ", ($i=="" ? "0" : $i); exit }' "$_bf" 2>/dev/null)
+            set -- $_mms
+            _orig=${1:-0}; _compr=${2:-0}; _memused=${3:-0}; _memlim=${4:-0}
+            _memmax=${5:-0}; _same=${6:-0}; _compacted=${7:-0}
+        fi
+        _backing=$(cat "$_sys_cfg/backing_dev" 2>/dev/null | tr -d '\r\n')
+        [ -n "$_backing" ] || _backing="none"
+    else
+        _zswap_prio=-1
+    fi
+
+    _loop_file_exists=0
+    _loop_file_bytes=0
+    if [ -f "$LOOP_FILE" ]; then
+        _loop_file_exists=1
+        _s=$(sc_file_size "$LOOP_FILE" 2>/dev/null) || _s=""
+        case "$_s" in ''|*[!0-9]*) _s=0 ;; esac
+        _loop_file_bytes=$_s
+    fi
+    _loopdev=$(sc_find_attached_loop "$LOOP_FILE") || _loopdev=""
+    _loop_attached=0; [ -n "$_loopdev" ] && _loop_attached=1
+    _loop_active=0; _loop_mode="none"
+    _l_total=0; _l_used=0; _l_prio="-1"
+    if [ -n "$_loopdev" ] && [ -n "$(sc_swap_field_by_base "${_loopdev##*/}" 3)" ]; then
+        _loop_active=1; _loop_mode="loop"
+        _l_total=$(sc_swap_field_by_base "${_loopdev##*/}" 3)
+        _l_used=$(sc_swap_field_by_base "${_loopdev##*/}" 4)
+        _l_prio=$(sc_swap_field_by_base "${_loopdev##*/}" 5)
+    elif [ -f "$LOOP_FILE" ] && [ -n "$(sc_swap_field_exact "$LOOP_FILE" 3)" ]; then
+        _loop_active=1; _loop_mode="direct"
+        _l_total=$(sc_swap_field_exact "$LOOP_FILE" 3)
+        _l_used=$(sc_swap_field_exact "$LOOP_FILE" 4)
+        _l_prio=$(sc_swap_field_exact "$LOOP_FILE" 5)
+    fi
+
+    _swaps=$(awk 'NR > 1 { printf "%s|%s|%s|%s|%s;", $1, $2, $3, $4, $5 }' /proc/swaps 2>/dev/null)
+    _avail=$(sc_data_avail_kb)
+    _boot_status=""
+    [ -f "$BOOT_STATUS_FILE" ] && _boot_status=$(head -n 1 "$BOOT_STATUS_FILE" 2>/dev/null | tr -d '\r')
+
+    kv ok 1
+    kv module_version "$_version"
+    kv module_version_code "$_version_code"
+    kv framework "$_framework"
+    kv android "$_android"
+    kv kernel "$(uname -r 2>/dev/null)"
+    kv arch "$_device"
+    kv device "$_device_name"
+    kv uid "$_uid"
+    kv data_dir "$DATA_DIR"
+
+    kv mem_total_kb "$_mem_total_kb"
+    kv mem_available_kb "$_mem_avail_kb"
+    kv mem_free_kb "$_mem_free_kb"
+    kv swap_total_kb "$_swap_total_kb"
+    kv swap_free_kb "$_swap_free_kb"
+    kv swap_cached_kb "$_swap_cached_kb"
+    kv runtime_swappiness "$_swappiness_now"
+
+    kv cfg_auto_apply "$AUTO_APPLY"
+    kv cfg_swappiness "$SWAPPINESS"
+    kv cfg_zram_enabled "$ZRAM_ENABLED"
+    kv cfg_zram_dev "$ZRAM_DEV"
+    kv cfg_zram_size_mb "$ZRAM_SIZE_MB"
+    kv cfg_zram_algo "$ZRAM_ALGO"
+    kv cfg_zram_priority "$ZRAM_PRIORITY"
+    kv cfg_zram_mem_limit_mb "$ZRAM_MEM_LIMIT_MB"
+    kv cfg_loop_enabled "$LOOP_ENABLED"
+    kv cfg_loop_size_mb "$LOOP_SIZE_MB"
+    kv cfg_loop_priority "$LOOP_PRIORITY"
+    kv cfg_loop_path "$LOOP_FILE"
+
+    kv cap_zram "$_cap_zram"
+    kv cap_zram_control "$_cap_zram_control"
+    kv cap_zram_compact "$_cap_compact"
+    kv cap_zram_mem_limit "$_cap_mem_limit"
+    kv cap_loop "$_cap_loop"
+
+    kv zram_devices "$_devs"
+    kv zram_dev "$ZRAM_DEV"
+    kv zram_exists "$_zexists"
+    kv zram_node "$_znode"
+    kv zram_disksize_bytes "$_zds"
+    kv zram_algo "$_zalgo"
+    kv zram_algos "$_zalgos"
+    if [ -n "$(sc_swap_field_by_base "zram$ZRAM_DEV" 3)" ]; then kv zram_active 1; else kv zram_active 0; fi
+    kv zram_swap_total_kb "${_zswap_total:-0}"
+    kv zram_swap_used_kb "${_zswap_used:-0}"
+    kv zram_swap_priority "${_zswap_prio:--1}"
+    kv zram_orig_bytes "$_orig"
+    kv zram_compr_bytes "$_compr"
+    kv zram_mem_used_bytes "$_memused"
+    kv zram_mem_limit_bytes "$_memlim"
+    kv zram_mem_used_max_bytes "$_memmax"
+    kv zram_same_pages "$_same"
+    kv zram_pages_compacted "$_compacted"
+    kv zram_backing_dev "$_backing"
+
+    kv loop_path "$LOOP_FILE"
+    kv loop_file_exists "$_loop_file_exists"
+    kv loop_file_bytes "$_loop_file_bytes"
+    kv loop_active "$_loop_active"
+    kv loop_mode "$_loop_mode"
+    kv loop_device "$_loopdev"
+    kv loop_attached "$_loop_attached"
+    kv loop_swap_total_kb "$_l_total"
+    kv loop_swap_used_kb "$_l_used"
+    kv loop_swap_priority "$_l_prio"
+
+    kv swaps "$_swaps"
+    kv data_avail_kb "$_avail"
+    kv boot_status "$(sc_oneline "$_boot_status")"
+
+    _last_log=$(tail -n 1 "$LOG_FILE" 2>/dev/null | tr -d '\r')
+    kv last_log "$(sc_oneline "$_last_log")"
+    return 0
+}
+
+# API: zram_apply <size_mb> <algo> <priority> <mem_limit_mb> <enabled> <dev>
+api_zram_apply() {
+    if [ $# -ne 6 ]; then emit_err "zram_apply 需要 6 个参数"; return 1; fi
+    _size=$(sc_parse_range "$1" 64 65536) || { emit_err "ZRAM 大小必须在 64–65536 MB 之间"; return 1; }
+    _algo=$2
+    sc_valid_algo "$_algo" || { emit_err "压缩算法名称不合法"; return 1; }
+    _prio=$(sc_parse_range "$3" 0 32767) || { emit_err "优先级必须在 0–32767 之间"; return 1; }
+    _ml=$(sc_parse_range "$4" 0 65536) || { emit_err "mem_limit 必须在 0–65536 MB 之间"; return 1; }
+    if [ "$_ml" -gt "$_size" ]; then emit_err "mem_limit 不能大于 ZRAM 大小"; return 1; fi
+    case "$5" in 0|1) _enabled=$5 ;; *) emit_err "enabled 只能是 0 或 1"; return 1 ;; esac
+    _dev=$(sc_parse_range "$6" 0 31) || { emit_err "zram 设备编号不合法"; return 1; }
+
+    if ! sc_zram_apply_core "$_dev" "$_size" "$_algo" "$_prio" "$_ml" "$_enabled"; then
+        sc_log "ZRAM 应用失败: $ERR_MSG"
+        emit_err "$ERR_MSG"
+        return 1
+    fi
+    ZRAM_ENABLED=$_enabled; ZRAM_DEV=$_dev; ZRAM_SIZE_MB=$_size; ZRAM_ALGO=$_algo
+    ZRAM_PRIORITY=$_prio; ZRAM_MEM_LIMIT_MB=$_ml
+    if ! sc_write_config; then emit_err "$ERR_MSG"; return 1; fi
+    sc_log "ZRAM 配置：enabled=$_enabled dev=$_dev size=${_size}MB algo=$_algo prio=$_prio mem_limit=${_ml}MB"
+    emit_ok "$RESULT_NOTE" "action=zram"
+    return 0
+}
+
+api_zram_compact() {
+    if [ $# -ne 0 ]; then emit_err "zram_compact 不接受参数"; return 1; fi
+    if sc_zram_compact_core "$ZRAM_DEV"; then
+        sc_log "手动压缩 ZRAM(zram$ZRAM_DEV) 成功"
+        emit_ok "$RESULT_NOTE" "action=zram_compact"
+        return 0
+    fi
+    sc_log "手动压缩 ZRAM 失败: $ERR_MSG"
+    emit_err "$ERR_MSG"
+    return 1
+}
+
+api_zram_release() {
+    if [ $# -ne 0 ]; then emit_err "zram_release 不接受参数"; return 1; fi
+    if sc_zram_release_core "$ZRAM_DEV"; then
+        sc_log "手动释放 ZRAM(zram$ZRAM_DEV) 成功"
+        emit_ok "$RESULT_NOTE" "action=zram_release"
+        return 0
+    fi
+    sc_log "手动释放 ZRAM 失败: $ERR_MSG"
+    emit_err "$ERR_MSG"
+    return 1
+}
+
+# API: loop_apply <size_mb> <priority> <enabled>
+api_loop_apply() {
+    if [ $# -ne 3 ]; then emit_err "loop_apply 需要 3 个参数"; return 1; fi
+    _size=$(sc_parse_range "$1" 64 65536) || { emit_err "Swap 文件大小必须在 64–65536 MB 之间"; return 1; }
+    _prio=$(sc_parse_range "$2" 0 32767) || { emit_err "优先级必须在 0–32767 之间"; return 1; }
+    case "$3" in 0|1) _enabled=$3 ;; *) emit_err "enabled 只能是 0 或 1"; return 1 ;; esac
+
+    if ! sc_loop_apply_core "$_size" "$_prio" "$_enabled"; then
+        sc_log "Loop Swap 应用失败: $ERR_MSG"
+        emit_err "$ERR_MSG"
+        return 1
+    fi
+    LOOP_ENABLED=$_enabled; LOOP_SIZE_MB=$_size; LOOP_PRIORITY=$_prio
+    if ! sc_write_config; then emit_err "$ERR_MSG"; return 1; fi
+    sc_log "Loop Swap 配置：enabled=$_enabled size=${_size}MB prio=$_prio"
+    emit_ok "$RESULT_NOTE" "action=loop"
+    return 0
+}
+
+api_loop_purge() {
+    if [ $# -ne 0 ]; then emit_err "loop_purge 不接受参数"; return 1; fi
+    if ! sc_loop_purge_core; then
+        sc_log "删除交换文件失败: $ERR_MSG"
+        emit_err "$ERR_MSG"
+        return 1
+    fi
+    LOOP_ENABLED=0
+    if ! sc_write_config; then emit_err "$ERR_MSG"; return 1; fi
+    sc_log "已删除交换文件并停用 Loop Swap，保留大小配置 ${LOOP_SIZE_MB}MB"
+    emit_ok "$RESULT_NOTE" "action=loop_purge"
+    return 0
+}
+
+# API: settings_save <auto_apply> <swappiness>
+api_settings_save() {
+    if [ $# -ne 2 ]; then emit_err "settings_save 需要 2 个参数"; return 1; fi
+    case "$1" in 0|1) _auto=$1 ;; *) emit_err "auto_apply 只能是 0 或 1"; return 1 ;; esac
+    _swap=$(sc_parse_range "$2" 0 100) || { emit_err "swappiness 必须在 0–100 之间"; return 1; }
+
+    if [ -w /proc/sys/vm/swappiness ]; then
+        _out=$(printf '%s\n' "$_swap" > /proc/sys/vm/swappiness 2>&1)
+        if [ -n "$_out" ]; then sc_log "写入 swappiness 失败: $_out"; fi
+        _now=$(cat /proc/sys/vm/swappiness 2>/dev/null | tr -d ' \r\n')
+        if [ "$_now" != "$_swap" ]; then
+            emit_err "写入 /proc/sys/vm/swappiness 失败（当前值 ${_now:-未知}）"
+            return 1
+        fi
+    else
+        emit_err "当前内核不允许修改 /proc/sys/vm/swappiness"
+        return 1
+    fi
+
+    AUTO_APPLY=$_auto; SWAPPINESS=$_swap
+    if ! sc_write_config; then emit_err "$ERR_MSG"; return 1; fi
+    sc_log "设置：auto_apply=$_auto swappiness=$_swap"
+    emit_ok "设置已保存并立即生效" "action=settings"
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+cmd_api() {
+    sc_ensure_dirs || { emit_err "$ERR_MSG"; return 1; }
+    sc_rotate_log
+    if [ "$(id -u)" != "0" ]; then emit_err "需要 root 权限"; return 1; fi
+    _act=${1:-}
+    _wait=60
+    [ "$_act" = "status" ] && _wait=20
+    if ! sc_lock "$_wait"; then emit_err "$ERR_MSG"; return 1; fi
+    if ! sc_ensure_config; then emit_err "$ERR_MSG"; return 1; fi
+
+    [ $# -gt 0 ] && shift
+    case "$_act" in
+        status) api_status ;;
+        zram_apply) api_zram_apply "$@" ;;
+        zram_compact) api_zram_compact "$@" ;;
+        zram_release) api_zram_release "$@" ;;
+        loop_apply) api_loop_apply "$@" ;;
+        loop_purge) api_loop_purge "$@" ;;
+        settings_save) api_settings_save "$@" ;;
+        *) emit_err "未知操作: ${_act:-空}" ;;
+    esac
+}
+
+cmd_init() {
+    sc_ensure_dirs || { printf '%s\n' "$ERR_MSG"; return 1; }
+    sc_rotate_log
+    if [ -f "$CONFIG_FILE" ]; then
+        sc_load_config
+        sc_log "init: 保留现有配置"
+        printf '保留现有配置：ZRAM %sMB/%s（%s），Loop Swap %sMB（%s）\n' \
+            "$ZRAM_SIZE_MB" "$ZRAM_ALGO" "$([ "$ZRAM_ENABLED" = 1 ] && echo 启用 || echo 停用)" \
+            "$LOOP_SIZE_MB" "$([ "$LOOP_ENABLED" = 1 ] && echo 启用 || echo 停用)"
+        return 0
+    fi
+    sc_ensure_config || { printf '%s\n' "$ERR_MSG"; return 1; }
+    printf '已写入默认配置：ZRAM %sMB/%s（%s），Loop Swap %sMB（%s）\n' \
+        "$ZRAM_SIZE_MB" "$ZRAM_ALGO" "$([ "$ZRAM_ENABLED" = 1 ] && echo 启用 || echo 停用)" \
+        "$LOOP_SIZE_MB" "$([ "$LOOP_ENABLED" = 1 ] && echo 启用 || echo 停用)"
+    return 0
+}
+
+cmd_boot() {
+    sc_ensure_dirs || return 1
+    sc_rotate_log
+    if [ "$(id -u)" != "0" ]; then sc_log "boot: 非 root，跳过"; return 1; fi
+    if ! sc_lock 60; then sc_log "boot: $ERR_MSG"; return 1; fi
+    if ! sc_ensure_config; then sc_log "boot: $ERR_MSG"; return 1; fi
+
+    _errs=""
+    _notes=""
+    sc_log "===== 开机应用开始 (auto_apply=$AUTO_APPLY) ====="
+
+    if [ "$AUTO_APPLY" != "1" ]; then
+        sc_log "自动应用已关闭，跳过"
+        sc_write_boot_status "已跳过（自动应用关闭）"
+        return 0
+    fi
+
+    # swappiness
+    if [ -w /proc/sys/vm/swappiness ]; then
+        printf '%s\n' "$SWAPPINESS" > /proc/sys/vm/swappiness 2>>"$LOG_FILE"
+        _now=$(cat /proc/sys/vm/swappiness 2>/dev/null | tr -d ' \r\n')
+        if [ "$_now" = "$SWAPPINESS" ]; then
+            sc_log "swappiness=$SWAPPINESS"
+        else
+            _errs="${_errs}swappiness(当前 ${_now:-?}) "
+            sc_log "写入 swappiness 失败"
+        fi
+    fi
+
+    # ZRAM first (higher default priority), then loop swap.
+    if [ "$ZRAM_ENABLED" = "1" ]; then
+        if sc_zram_apply_core "$ZRAM_DEV" "$ZRAM_SIZE_MB" "$ZRAM_ALGO" "$ZRAM_PRIORITY" "$ZRAM_MEM_LIMIT_MB" 1; then
+            sc_log "ZRAM 开机应用成功: $RESULT_NOTE"
+            _notes="${_notes} · ZRAM ${ZRAM_SIZE_MB}MB"
+        else
+            sc_log "ZRAM 开机应用失败: $ERR_MSG"
+            _errs="${_errs}ZRAM: $ERR_MSG "
+        fi
+    else
+        sc_log "ZRAM 已禁用，跳过"
+    fi
+
+    if [ "$LOOP_ENABLED" = "1" ]; then
+        if sc_loop_apply_core "$LOOP_SIZE_MB" "$LOOP_PRIORITY" 1; then
+            sc_log "Loop Swap 开机应用成功: $RESULT_NOTE"
+            _notes="${_notes} · Loop ${LOOP_SIZE_MB}MB"
+        else
+            sc_log "Loop Swap 开机应用失败: $ERR_MSG"
+            _errs="${_errs}Loop: $ERR_MSG "
+        fi
+    else
+        sc_log "Loop Swap 已禁用，跳过"
+    fi
+
+    if [ -n "$_errs" ]; then
+        sc_write_boot_status "失败：$_errs"
+        sc_log "===== 开机应用结束（有错误）====="
+        return 1
+    fi
+    sc_write_boot_status "OK · $(date '+%m-%d %H:%M' 2>/dev/null)${_notes}"
+    sc_log "===== 开机应用结束 ====="
+    return 0
+}
+
+cmd_uninstall() {
+    sc_ensure_dirs || return 0
+    sc_rotate_log
+    sc_lock 30 || { sc_log "uninstall: $ERR_MSG"; return 1; }
+    sc_load_config
+    sc_log "===== 卸载清理开始 ====="
+    if ! sc_loop_stop_core; then
+        sc_log "卸载清理失败，保留数据目录以避免破坏活动中的 Swap: $ERR_MSG"
+        return 1
+    fi
+    rm -f "$LOOP_FILE" 2>>"$LOG_FILE" || { sc_log "无法删除交换文件 $LOOP_FILE"; return 1; }
+    for _f in "$LOOP_FILE".tmp.*; do
+        [ -e "$_f" ] && rm -f "$_f" 2>/dev/null
+    done
+    sc_log "卸载清理完成（ZRAM 不做停机修改，重启后由系统接管）"
+    case "$DATA_DIR" in
+        '/'|'/data'|'/data/adb'|'/data/local/tmp'|'/sdcard'|'/storage'|'')
+            sc_log "拒绝删除可疑数据目录: $DATA_DIR"
+            return 1 ;;
+    esac
+    cd / 2>/dev/null || true
+    rm -rf "$DATA_DIR" 2>/dev/null || { sc_log "无法删除数据目录 $DATA_DIR"; return 1; }
+    return 0
+}
+
+cmd_logs() {
+    if [ -f "$LOG_FILE" ]; then
+        tail -n 120 "$LOG_FILE" 2>/dev/null
+    else
+        printf '暂无日志\n'
+    fi
+}
+
+usage() {
+    printf 'SwapLoom - ZRAM & Loop Swap manager\n'
+    printf 'Usage: swaploom <init|boot|uninstall|logs|api <command> [args...]>\n'
+}
+
+case "${1:-}" in
+    api) shift; cmd_api "$@" ;;
+    init) cmd_init ;;
+    boot) cmd_boot ;;
+    uninstall) cmd_uninstall ;;
+    logs) cmd_logs ;;
+    *) usage; exit 2 ;;
+esac
