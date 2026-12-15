@@ -1,0 +1,46 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Syntax checks
+        run: |
+          set -euo pipefail
+          bash -n swaploom customize.sh service.sh action.sh uninstall.sh
+          node --check webroot/app.js
+          node --check tests/webui/stub.js
+          python3 -m py_compile scripts/build.py
+
+      - name: Validate and build module package
+        run: python3 scripts/build.py --tag "${GITHUB_REF_NAME}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" \
+            "dist/swaploom-${TAG}.zip" \
+            "dist/swaploom-${TAG}.zip.sha256" \
+            "update.json" \
+            "dist/release-notes.md" \
+            --verify-tag \
+            --title "SwapLoom ${TAG}" \
+            --notes-file dist/release-notes.md

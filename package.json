@@ -1,0 +1,15 @@
+{
+  "name": "swaploom",
+  "version": "1.0.0",
+  "private": true,
+  "description": "SwapLoom - ZRAM & Loop Swap manager module for Android root solutions",
+  "scripts": {
+    "test:webui": "node tests/webui/interact.mjs",
+    "shots:webui": "node tests/webui/shoot.mjs",
+    "icon": "node scripts/render-icon.mjs",
+    "build": "python scripts/build.py"
+  },
+  "devDependencies": {
+    "playwright": "^1.66.0"
+  }
+}
