@@ -1,0 +1,506 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' data:; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" id="themeColorMeta" content="#edf1ec">
+<title>SwapLoom · ZRAM &amp; Loop Swap</title>
+<link rel="icon" href="./favicon.svg" type="image/svg+xml">
+<script>
+(function () {
+  var pref = 'auto';
+  try { pref = localStorage.getItem('swaploom.theme') || 'auto'; } catch (e) {}
+  var dark = pref === 'dark' || (pref !== 'light' && window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+  var meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', dark ? '#070d0b' : '#edf1ec');
+})();
+</script>
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+
+<!-- Icon sprite -->
+<svg xmlns="http://www.w3.org/2000/svg" class="sprite" aria-hidden="true" focusable="false">
+  <symbol id="i-gauge" viewBox="0 0 24 24"><path d="M4 15a8.5 8.5 0 1 1 16 0"/><path d="M12 15l4-4"/><circle cx="12" cy="15" r="1.2" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12 3 3.5 7.5 12 12l8.5-4.5L12 3Z"/><path d="m3.5 12 8.5 4.5 8.5-4.5"/><path d="m3.5 16.5 8.5 4.5 8.5-4.5"/></symbol>
+  <symbol id="i-swap" viewBox="0 0 24 24"><path d="M4 8h14"/><path d="m14 4 4 4-4 4"/><path d="M20 16H6"/><path d="m10 12-4 4 4 4"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 7h9"/><path d="M17 7h3"/><circle cx="15" cy="7" r="2"/><path d="M4 17h3"/><path d="M11 17h9"/><circle cx="9" cy="17" r="2"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.65 17.65l1.42 1.42M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.65 6.35l1.42-1.42"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5Z"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.9-3M4 5v4h4"/><path d="M4 13a8 8 0 0 0 14.9 3M20 19v-4h-4"/></symbol>
+  <symbol id="i-compress" viewBox="0 0 24 24"><path d="M4 14h6v6"/><path d="M20 10h-6V4"/><path d="m14 10 7-7"/><path d="m3 21 7-7"/></symbol>
+  <symbol id="i-eject" viewBox="0 0 24 24"><path d="M5 13l7-8 7 8H5Z"/><path d="M5 18h14"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16"/><path d="M9 7V4h6v3"/><path d="M6 7l1 13h10l1-13"/><path d="M10 11v6M14 11v6"/></symbol>
+  <symbol id="i-hard-drive" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="3"/><path d="M3 13h18"/><path d="M7 16h.01M11 16h.01"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 17h4"/></symbol>
+  <symbol id="i-loop" viewBox="0 0 24 24"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></symbol>
+  <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4.5 4.5L19 7"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 3 2.5 20h19L12 3Z"/><path d="M12 9v5"/><circle cx="12" cy="17" r=".8" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><circle cx="12" cy="8" r=".8" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+  <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 7 5 5-5 5"/><path d="M12 17h8"/></symbol>
+  <symbol id="i-palette" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 0 18c1.4 0 2.2-.9 2.2-2 0-.6-.2-1-.5-1.5-.3-.4-.5-.8-.5-1.3 0-1 .8-1.8 1.8-1.8H17a4 4 0 0 0 4-4c0-4.1-4-7.4-9-7.4Z"/><circle cx="7.5" cy="11" r="1" fill="currentColor" stroke="none"/><circle cx="10" cy="7.5" r="1" fill="currentColor" stroke="none"/><circle cx="14.5" cy="7.5" r="1" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/><path d="M10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 4.5 6v6c0 4.4 3 7.6 7.5 9 4.5-1.4 7.5-4.6 7.5-9V6L12 3Z"/><path d="m9 12 2 2 4-4"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></symbol>
+  <symbol id="i-memory" viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="10" rx="2.5"/><path d="M7 10v4M11 10v4M15 10v4M19 10v4"/><path d="M7 7V4M17 7V4M7 20v-3M17 20v-3"/></symbol>
+</svg>
+
+<div class="busy-bar" aria-hidden="true"></div>
+<div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
+
+<!-- First-load screen -->
+<div class="boot-screen" id="bootScreen" role="status" aria-live="polite">
+  <div class="boot-inner">
+    <div class="boot-logo"><svg class="icon"><use href="#i-layers"></use></svg></div>
+    <div class="boot-spinner" aria-hidden="true"></div>
+    <h2 id="bootTitle">正在连接 SwapLoom…</h2>
+    <p id="bootSub">通过 Root WebUI 读取内核状态</p>
+    <button class="btn primary" id="bootRetry" type="button" hidden>重新连接</button>
+  </div>
+</div>
+
+<header class="topbar">
+  <a class="brand" href="#overview" data-tab="overview" aria-label="SwapLoom 首页">
+    <span class="brand-mark"><svg class="icon"><use href="#i-layers"></use></svg></span>
+    <span class="brand-text"><strong>SwapLoom</strong><small>ZRAM · LOOP SWAP</small></span>
+  </a>
+  <nav class="tabs" aria-label="主导航">
+    <button class="tab is-active" type="button" data-tab="overview" aria-current="page"><svg class="icon"><use href="#i-gauge"></use></svg><span>概览</span></button>
+    <button class="tab" type="button" data-tab="zram"><svg class="icon"><use href="#i-layers"></use></svg><span>ZRAM</span></button>
+    <button class="tab" type="button" data-tab="loop"><svg class="icon"><use href="#i-loop"></use></svg><span>SWAP</span></button>
+    <button class="tab" type="button" data-tab="settings"><svg class="icon"><use href="#i-sliders"></use></svg><span>设置</span></button>
+  </nav>
+  <div class="top-actions">
+    <button class="icon-btn" id="themeToggle" type="button" aria-label="切换深浅色主题" title="切换深浅色主题">
+      <svg class="icon"><use id="themeToggleIcon" href="#i-moon"></use></svg>
+    </button>
+    <button class="icon-btn" id="refreshBtn" type="button" aria-label="刷新状态" title="刷新状态">
+      <svg class="icon"><use href="#i-refresh"></use></svg>
+    </button>
+  </div>
+</header>
+
+<main class="shell">
+
+  <!-- ===================== OVERVIEW ===================== -->
+  <section class="view is-active" id="view-overview" data-view="overview" aria-label="概览">
+    <div id="overviewContent"></div>
+  </section>
+
+  <!-- ===================== ZRAM ===================== -->
+  <section class="view" id="view-zram" data-view="zram" aria-label="ZRAM 管理" hidden>
+    <div class="view-head">
+      <div>
+        <p class="eyebrow">COMPRESSED MEMORY</p>
+        <h1>ZRAM 管理</h1>
+        <p class="sub">以压缩块设备充当高速 Swap，优先承接匿名页换出。</p>
+      </div>
+      <div class="head-side"><span class="pill neutral" id="zramStatusPill">读取中</span></div>
+    </div>
+
+    <div class="split-layout">
+      <div class="stack">
+        <section class="card">
+          <div class="card-head">
+            <div class="card-title">
+              <span class="icon-box teal"><svg class="icon"><use href="#i-layers"></use></svg></span>
+              <div><h2>运行快照</h2><p id="zramSnapSub">zram0</p></div>
+            </div>
+            <span class="pill neutral" id="zramSnapState">—</span>
+          </div>
+
+          <div class="big-metric">
+            <div>
+              <span class="metric-label">Swap 已用</span>
+              <div class="metric-value"><b id="zramUsedBig">—</b><span id="zramTotalBig">/ —</span></div>
+            </div>
+            <div class="metric-side"><span>使用率</span><b id="zramUsedPct">—</b></div>
+          </div>
+          <div class="bar" role="progressbar" aria-label="ZRAM 使用率" aria-valuemin="0" aria-valuemax="100" id="zramBarWrap"><span class="bar-fill teal" id="zramUsedBar"></span></div>
+
+          <div class="stat-grid">
+            <div class="stat"><span>压缩比</span><b id="zramRatio">—</b></div>
+            <div class="stat"><span>节省内存</span><b id="zramSaved">—</b></div>
+            <div class="stat"><span>原始数据</span><b id="zramOrig">—</b></div>
+            <div class="stat"><span>压缩后数据</span><b id="zramCompr">—</b></div>
+            <div class="stat"><span>实际占用</span><b id="zramMemUsed">—</b></div>
+            <div class="stat"><span>内存上限</span><b id="zramMemLimit">—</b></div>
+            <div class="stat"><span>同页合并</span><b id="zramSame">—</b></div>
+            <div class="stat"><span>已整理页</span><b id="zramCompacted">—</b></div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div class="card-title">
+              <span class="icon-box amber"><svg class="icon"><use href="#i-zap"></use></svg></span>
+              <div><h2>手动维护</h2><p>按需整理压缩内存，或释放 ZRAM 中的全部数据</p></div>
+            </div>
+          </div>
+          <div class="action-list">
+            <div class="action-row">
+              <div class="action-copy">
+                <b>压缩 ZRAM</b>
+                <p>执行 <code>compact</code>，回收分散的空闲页、整理碎片；不会中断 Swap，也不会丢弃数据。</p>
+              </div>
+              <button class="btn soft" id="zramCompactBtn" type="button" data-action="zram-compact"><svg class="icon"><use href="#i-compress"></use></svg><span>立即压缩</span></button>
+            </div>
+            <div class="action-row">
+              <div class="action-copy">
+                <b>释放 ZRAM</b>
+                <p>先 <code>swapoff</code> 把数据换回物理内存，再重置设备清空占用；配置保持启用，下次开机或再次应用会恢复。</p>
+              </div>
+              <button class="btn danger-ghost" id="zramReleaseBtn" type="button" data-action="zram-release"><svg class="icon"><use href="#i-eject"></use></svg><span>释放</span></button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div class="stack">
+        <section class="card">
+          <div class="card-head">
+            <div class="card-title">
+              <span class="icon-box slate"><svg class="icon"><use href="#i-sliders"></use></svg></span>
+              <div><h2>ZRAM 配置</h2><p>保存后立即生效，下次开机自动沿用</p></div>
+            </div>
+            <span class="dirty-badge" id="zramDirty" hidden>未保存</span>
+          </div>
+
+          <form id="zramForm" novalidate autocomplete="off">
+            <div class="switch-row">
+              <div>
+                <label class="field-label" for="zramEnabled">启用 ZRAM</label>
+                <p class="field-help">关闭并保存会先换回数据，再停用并重置设备</p>
+              </div>
+              <label class="switch"><input type="checkbox" id="zramEnabled"><span class="switch-track" aria-hidden="true"></span></label>
+            </div>
+
+            <div class="field">
+              <div class="field-top">
+                <label class="field-label" for="zramSizeNum">容量</label>
+                <div class="num-unit"><input class="input num-input" type="number" id="zramSizeNum" min="64" max="65536" step="64" inputmode="numeric" aria-label="ZRAM 容量（MB）"><span>MB</span></div>
+              </div>
+              <input class="range" type="range" id="zramSizeRange" min="512" max="16384" step="256" aria-label="ZRAM 容量滑块">
+              <div class="range-meta"><span>512 MB</span><span id="zramSizeHint">—</span><span id="zramRangeMaxLabel">—</span></div>
+              <div class="chips" id="zramPresetChips" role="group" aria-label="ZRAM 容量预设"></div>
+            </div>
+
+            <div class="field">
+              <div class="field-top">
+                <span class="field-label" id="zramAlgoLabel">压缩算法</span>
+                <span class="field-note">仅列出当前内核支持项</span>
+              </div>
+              <div class="chips algo-chips" id="zramAlgoChips" role="group" aria-labelledby="zramAlgoLabel"></div>
+              <p class="field-help" id="zramAlgoHelp">lz4 兼顾速度与压缩比；zstd 压缩率更高但更耗 CPU。</p>
+            </div>
+
+            <div class="field-grid">
+              <div class="field">
+                <div class="field-top"><label class="field-label" for="zramPrio">Swap 优先级</label></div>
+                <input class="input" type="number" id="zramPrio" min="0" max="32767" step="1" inputmode="numeric">
+                <p class="field-help">数值越大越优先使用，建议高于 Loop Swap。</p>
+              </div>
+            </div>
+
+            <details class="advanced" id="zramAdvanced">
+              <summary><span>高级选项</span><small>mem_limit 内存上限</small><svg class="icon chev"><use href="#i-chevron"></use></svg></summary>
+              <div class="field" id="zramMemLimitField">
+                <div class="field-top">
+                  <label class="field-label" for="zramMemLimit">mem_limit</label>
+                  <div class="num-unit"><input class="input num-input" type="number" id="zramMemLimit" min="0" max="65536" step="64" inputmode="numeric" aria-label="ZRAM 内存上限（MB）"><span>MB</span></div>
+                </div>
+                <p class="field-help" id="zramMemLimitHelp">0 表示不限制。设置后 zram 实际占用的物理内存不超过该值。</p>
+              </div>
+            </details>
+
+            <div class="form-foot">
+              <button class="btn ghost" id="zramResetBtn" type="button">还原</button>
+              <button class="btn primary" id="zramApplyBtn" type="submit"><svg class="icon"><use href="#i-check"></use></svg><span>保存并应用</span></button>
+            </div>
+          </form>
+        </section>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== LOOP SWAP ===================== -->
+  <section class="view" id="view-loop" data-view="loop" aria-label="Swap 管理" hidden>
+    <div class="view-head">
+      <div>
+        <p class="eyebrow">DISK BACKED SWAP</p>
+        <h1>Loop Swap 管理</h1>
+        <p class="sub">交换文件优先映射到空闲 loop 设备，再交给内核作为 Swap 使用。</p>
+      </div>
+      <div class="head-side"><span class="pill neutral" id="loopStatusPill">读取中</span></div>
+    </div>
+
+    <div class="split-layout">
+      <div class="stack">
+        <section class="card">
+          <div class="card-head">
+            <div class="card-title">
+              <span class="icon-box blue"><svg class="icon"><use href="#i-loop"></use></svg></span>
+              <div><h2>映射链路</h2><p>Loop 优先，直接文件仅作为回退</p></div>
+            </div>
+            <span class="pill neutral" id="loopSnapState">—</span>
+          </div>
+
+          <div class="loop-flow" aria-label="交换文件到内核 Swap 的映射链路">
+            <div class="flow-node" id="flowFile">
+              <span class="flow-ico"><svg class="icon"><use href="#i-file"></use></svg></span>
+              <b>交换文件</b><small id="flowFileSub">swapfile.img</small>
+            </div>
+            <div class="flow-link"><span></span><svg class="icon"><use href="#i-chevron"></use></svg></div>
+            <div class="flow-node" id="flowLoop">
+              <span class="flow-ico"><svg class="icon"><use href="#i-loop"></use></svg></span>
+              <b>Loop 设备</b><small id="flowLoopSub">—</small>
+            </div>
+            <div class="flow-link"><span></span><svg class="icon"><use href="#i-chevron"></use></svg></div>
+            <div class="flow-node" id="flowSwap">
+              <span class="flow-ico"><svg class="icon"><use href="#i-swap"></use></svg></span>
+              <b>内核 Swap</b><small id="flowSwapSub">—</small>
+            </div>
+          </div>
+
+          <div class="alert warn" id="loopFallbackNote" hidden>
+            <svg class="icon"><use href="#i-alert"></use></svg>
+            <div><b>当前为直接文件回退模式</b><p>Loop 映射未能建立，内核直接使用交换文件。功能可用，但兼容性与性能不如 Loop 模式。</p></div>
+            <button class="btn ghost sm" type="button" data-action="open-logs">查看日志</button>
+          </div>
+
+          <div class="big-metric">
+            <div>
+              <span class="metric-label">Swap 已用</span>
+              <div class="metric-value"><b id="loopUsedBig">—</b><span id="loopTotalBig">/ —</span></div>
+            </div>
+            <div class="metric-side"><span>使用率</span><b id="loopUsedPct">—</b></div>
+          </div>
+          <div class="bar" role="progressbar" aria-label="Loop Swap 使用率" aria-valuemin="0" aria-valuemax="100" id="loopBarWrap"><span class="bar-fill blue" id="loopUsedBar"></span></div>
+
+          <div class="stat-grid four">
+            <div class="stat"><span>交换文件</span><b id="loopStatFile">—</b></div>
+            <div class="stat"><span>映射模式</span><b id="loopStatMode">—</b></div>
+            <div class="stat"><span>Loop 设备</span><b id="loopStatDev">—</b></div>
+            <div class="stat"><span>Swap 优先级</span><b id="loopStatPrio">—</b></div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <div class="card-title">
+              <span class="icon-box amber"><svg class="icon"><use href="#i-eject"></use></svg></span>
+              <div><h2>手动维护</h2><p>释放当前 Swap，或回收交换文件占用的存储空间</p></div>
+            </div>
+          </div>
+          <div class="action-list">
+            <div class="action-row">
+              <div class="action-copy">
+                <b>停用并释放 Swap</b>
+                <p>执行 <code>swapoff</code> 把数据换回内存并分离 loop 设备；保留交换文件，下次启用无需重新创建。</p>
+              </div>
+              <button class="btn soft" id="loopStopBtn" type="button" data-action="loop-stop"><svg class="icon"><use href="#i-eject"></use></svg><span>停用</span></button>
+            </div>
+            <div class="action-row">
+              <div class="action-copy">
+                <b>删除交换文件</b>
+                <p>先停用并分离，再删除磁盘上的交换文件并关闭开机启用；该文件不可恢复，存储空间会归还给 <code>/data</code>。</p>
+              </div>
+              <button class="btn danger-ghost" id="loopPurgeBtn" type="button" data-action="loop-purge"><svg class="icon"><use href="#i-trash"></use></svg><span>删除文件</span></button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <div class="stack">
+        <section class="card">
+          <div class="card-head">
+            <div class="card-title">
+              <span class="icon-box slate"><svg class="icon"><use href="#i-sliders"></use></svg></span>
+              <div><h2>Swap 配置</h2><p>保存后立即生效，下次开机自动沿用</p></div>
+            </div>
+            <span class="dirty-badge" id="loopDirty" hidden>未保存</span>
+          </div>
+
+          <form id="loopForm" novalidate autocomplete="off">
+            <div class="switch-row">
+              <div>
+                <label class="field-label" for="loopEnabled">启用 Loop Swap</label>
+                <p class="field-help">关闭并保存会 swapoff 并分离设备，保留交换文件</p>
+              </div>
+              <label class="switch"><input type="checkbox" id="loopEnabled"><span class="switch-track" aria-hidden="true"></span></label>
+            </div>
+
+            <div class="field">
+              <div class="field-top">
+                <label class="field-label" for="loopSizeNum">交换文件大小</label>
+                <div class="num-unit"><input class="input num-input" type="number" id="loopSizeNum" min="64" max="65536" step="64" inputmode="numeric" aria-label="交换文件大小（MB）"><span>MB</span></div>
+              </div>
+              <input class="range" type="range" id="loopSizeRange" min="512" max="16384" step="256" aria-label="交换文件大小滑块">
+              <div class="range-meta"><span>512 MB</span><span id="loopSizeHint">建议 1–4 GB，按需调整</span><span id="loopRangeMaxLabel">16 GB</span></div>
+              <div class="chips" id="loopPresetChips" role="group" aria-label="Swap 大小预设"></div>
+            </div>
+
+            <div class="field-grid">
+              <div class="field">
+                <div class="field-top"><label class="field-label" for="loopPrio">Swap 优先级</label></div>
+                <input class="input" type="number" id="loopPrio" min="0" max="32767" step="1" inputmode="numeric">
+                <p class="field-help">通常低于 ZRAM 优先级，让 Hot Swap 先使用压缩内存。</p>
+              </div>
+            </div>
+
+            <div class="path-box">
+              <div><span>交换文件路径</span><code id="loopPathText">—</code></div>
+              <span class="pill neutral">固定位置</span>
+            </div>
+
+            <div class="callout">
+              <svg class="icon"><use href="#i-info"></use></svg>
+              <p>启用流程：分配空闲 <b>Loop</b> 设备 → 挂载交换文件 → <code>mkswap</code> → <code>swapon -p</code>。只有 Loop 分配或启用失败时才回退为直接文件；创建或扩容需要写入等量磁盘空间，并额外保留 256 MB 余量。</p>
+            </div>
+
+            <div class="form-foot">
+              <button class="btn ghost" id="loopResetBtn" type="button">还原</button>
+              <button class="btn primary" id="loopApplyBtn" type="submit"><svg class="icon"><use href="#i-check"></use></svg><span>保存并应用</span></button>
+            </div>
+          </form>
+        </section>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===================== SETTINGS ===================== -->
+  <section class="view" id="view-settings" data-view="settings" aria-label="设置" hidden>
+    <div class="view-head">
+      <div>
+        <p class="eyebrow">PREFERENCES &amp; DIAGNOSTICS</p>
+        <h1>设置</h1>
+        <p class="sub">全局内存策略、外观、模块信息与运行日志。</p>
+      </div>
+    </div>
+
+    <div class="settings-grid">
+      <section class="card general-card">
+        <div class="card-head">
+          <div class="card-title">
+            <span class="icon-box teal"><svg class="icon"><use href="#i-sliders"></use></svg></span>
+            <div><h2>常规</h2><p>开机行为与内核换页倾向</p></div>
+          </div>
+          <span class="dirty-badge" id="settingsDirty" hidden>未保存</span>
+        </div>
+        <form id="settingsForm" novalidate autocomplete="off">
+          <div class="switch-row">
+            <div>
+              <label class="field-label" for="settingsAuto">开机自动应用</label>
+              <p class="field-help">关闭后开机不会改动 ZRAM、Loop Swap 和 swappiness；当前已启用的交换空间保持不变。</p>
+            </div>
+            <label class="switch"><input type="checkbox" id="settingsAuto"><span class="switch-track" aria-hidden="true"></span></label>
+          </div>
+          <div class="field">
+            <div class="field-top">
+              <label class="field-label" for="swappinessRange">swappiness</label>
+              <span class="value-badge" id="swappinessOut">100</span>
+            </div>
+            <input class="range" type="range" id="swappinessRange" min="0" max="100" step="1" aria-label="swappiness">
+            <div class="range-meta"><span>0 · 尽量不换出</span><span id="swappinessRuntime">当前运行值 —</span><span>100 · 积极换出</span></div>
+            <p class="field-help">内核换出匿名页的积极程度。搭配 ZRAM 时通常保持 100；较低的值会减少换出，但可能浪费压缩内存的作用。</p>
+          </div>
+          <div class="form-foot">
+            <button class="btn ghost" id="settingsResetBtn" type="button">还原</button>
+            <button class="btn primary" id="settingsSaveBtn" type="submit"><svg class="icon"><use href="#i-check"></use></svg><span>保存设置</span></button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card appearance-card">
+        <div class="card-head">
+          <div class="card-title">
+            <span class="icon-box slate"><svg class="icon"><use href="#i-palette"></use></svg></span>
+            <div><h2>外观</h2><p>颜色主题随你选，默认跟随系统</p></div>
+          </div>
+        </div>
+        <div class="segmented" id="themeSeg" role="group" aria-label="主题模式">
+          <button class="segmented-item" type="button" data-theme-choice="auto">自动</button>
+          <button class="segmented-item" type="button" data-theme-choice="light">浅色</button>
+          <button class="segmented-item" type="button" data-theme-choice="dark">深色</button>
+        </div>
+        <p class="field-help theme-help" id="themeHelp">跟随系统深色模式自动切换。</p>
+        <div class="info-tip">
+          <svg class="icon"><use href="#i-shield"></use></svg>
+          <p>面板本身不请求网络，模块更新由 root 管理器检查；CSS、JS 与图标均已内置于模块，不加载第三方字体或脚本。</p>
+        </div>
+      </section>
+
+      <section class="card info-card">
+        <div class="card-head">
+          <div class="card-title">
+            <span class="icon-box blue"><svg class="icon"><use href="#i-cpu"></use></svg></span>
+            <div><h2>模块信息</h2><p>运行环境与内核能力探测</p></div>
+          </div>
+        </div>
+        <dl class="info-grid">
+          <div><dt>模块版本</dt><dd id="infoVersion">—</dd></div>
+          <div><dt>运行框架</dt><dd id="infoFramework">—</dd></div>
+          <div><dt>内核版本</dt><dd id="infoKernel" class="mono">—</dd></div>
+          <div><dt>Android</dt><dd id="infoAndroid">—</dd></div>
+          <div><dt>架构 / 设备</dt><dd id="infoArch">—</dd></div>
+          <div><dt>WebUI 桥接</dt><dd id="infoBridge">—</dd></div>
+          <div class="wide"><dt>数据目录</dt><dd id="infoDataDir" class="mono">—</dd></div>
+        </dl>
+        <div class="cap-block">
+          <span class="field-label">内核能力</span>
+          <div class="cap-row" id="capRow"></div>
+        </div>
+      </section>
+
+      <section class="card logs-card">
+        <div class="card-head">
+          <div class="card-title">
+            <span class="icon-box amber"><svg class="icon"><use href="#i-terminal"></use></svg></span>
+            <div><h2>运行日志</h2><p>最近 120 行，完整日志位于数据目录的 <code>swaploom.log</code></p></div>
+          </div>
+          <div class="head-actions">
+            <button class="btn ghost sm" id="logCopyBtn" type="button"><svg class="icon"><use href="#i-copy"></use></svg><span>复制</span></button>
+            <button class="btn soft sm" id="logRefreshBtn" type="button"><svg class="icon"><use href="#i-refresh"></use></svg><span>刷新</span></button>
+          </div>
+        </div>
+        <pre class="log-view" id="logView" tabindex="0">切换到设置页后加载日志…</pre>
+      </section>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <span><b>SwapLoom</b> <span id="footerVersion">v1.0.0</span> · 本地面板</span>
+    <span id="footerRuntime">—</span>
+  </footer>
+</main>
+
+<nav class="dock" aria-label="主导航">
+  <button class="dock-item is-active" type="button" data-tab="overview"><svg class="icon"><use href="#i-gauge"></use></svg><span>概览</span></button>
+  <button class="dock-item" type="button" data-tab="zram"><svg class="icon"><use href="#i-layers"></use></svg><span>ZRAM</span></button>
+  <button class="dock-item" type="button" data-tab="loop"><svg class="icon"><use href="#i-loop"></use></svg><span>SWAP</span></button>
+  <button class="dock-item" type="button" data-tab="settings"><svg class="icon"><use href="#i-sliders"></use></svg><span>设置</span></button>
+</nav>
+
+<!-- Confirm dialog -->
+<div class="modal-backdrop" id="modalBackdrop" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle" aria-describedby="modalMessage">
+    <div class="modal-icon" id="modalIcon"><svg class="icon"><use href="#i-alert"></use></svg></div>
+    <h3 id="modalTitle">确认操作</h3>
+    <p id="modalMessage"></p>
+    <div class="modal-detail" id="modalDetail" hidden></div>
+    <div class="modal-actions">
+      <button class="btn ghost" id="modalCancel" type="button">取消</button>
+      <button class="btn primary" id="modalConfirm" type="button">确认</button>
+    </div>
+  </div>
+</div>
+
+<script src="./app.js" defer></script>
+</body>
+</html>
