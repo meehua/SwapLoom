@@ -3,6 +3,16 @@
 本项目的重要变更记录在此处。版本号与 Git tag（`vX.Y.Z`）保持一致，
 `module.prop` 的 `versionCode` 按 `major*10000 + minor*100 + patch` 计算。
 
+## [v1.0.2] - 2026-12-16
+
+### Fixed
+
+- 修复在已配置状态下修改配置并保存时 WebUI 长时间无响应的问题：`zram_apply`、`zram_compact`、
+  `zram_release`、`loop_apply`、`loop_purge` 改为后台任务（`job_start` / `job_status`）。
+  APatch 的 `ksu.exec` 是同步调用，现在会立即返回，页面顶部显示进度与已用时间，
+  期间仍可切换页面、刷新状态，完成后自动刷新结果；重新打开 WebUI 会接续仍在运行的任务。
+- `status` / `job_status` 查询不再占用全局操作锁；后台任务输出与状态写入数据目录（`0600`）。
+
 ## [v1.0.1] - 2026-12-16
 
 ### Removed

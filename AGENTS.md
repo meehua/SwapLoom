@@ -48,9 +48,14 @@
   - `comp_algorithm` 用 `tr -d '[]'` + shell 循环解析（BusyBox awk 与 Toybox awk 对 `/[\[\]]/` 行为不同）；分词前先 `set -f`，
     防止 `[zstd]` 被 glob 展开。已用 `sc_zram_*` 封装，优先复用。
 - 所有 API 参数先校验范围/格式再使用；失败返回 `ok=0` + `message=...`；成功返回 `ok=1`。`emit_ok` 支持多行附加字段。
-- `cmd_api` 的所有动作都在全局锁内执行；模块不发起网络请求，不要在网络 I/O 期间持锁。
+- `cmd_api` 中的写操作与后台 worker 内的操作都在全局锁内执行；`status` / `job_status` / `job_start` 必须快速返回、
+  不占全局锁，保证耗时任务期间 WebUI 仍可轮询状态。模块不发起网络请求，不要在网络 I/O 期间持锁。
+- 后台任务用一次性脱离进程（`__job` + `job.state` / `job.out` / `job.err` + `.job.d/pid` 存活标记），只允许
+  `zram_apply`、`zram_compact`、`zram_release`、`loop_apply`、`loop_purge`；同一时间只允许一个任务。
+  子进程必须重定向 stdin/stdout/stderr，避免阻塞管理器的 exec 管道；任务结束必须原子写入成功/失败状态。
+- APatch 的 `ksu.exec` 是同步调用，WebUI 不要直接 `apiCall` 长时间操作；耗时操作一律走 `job_start` + `job_status` 轮询。
 - `boot` 必须幂等：配置与目标一致时不重复 `swapoff`/重建交换文件；失败要写 `boot-status` 并保留可用状态。
-- 不引入常驻守护进程、定时任务或后台循环；开机一次性应用即可。
+- 不引入常驻守护进程、定时任务或后台循环；仅允许一次性后台任务进程处理耗时操作，开机一次性应用即可。
 
 ### WebUI
 
@@ -60,6 +65,7 @@
 - 修改表单/按钮/状态渲染时同步维护 `syncButtons()`、`renderAll()`、`populateForms()`、`initBridge()` 以及 `tests/webui/stub.js`。
 - 破坏性操作（释放 ZRAM、停用/删除 Loop Swap、触发 `swapoff` 的重配置）必须保留二次确认弹窗。
 - WebUI 不实现更新检查、不发起网络请求；模块更新完全由 root 管理器读取 `module.prop` 的 `updateJson` 处理。
+- 修改 `syncButtons()` / 任务流程时同步更新 `tests/webui/stub.js` 的 `job_start` / `job_status` 模拟与 `interact.mjs` 用例。
 
 ### 模块更新（交给 root 管理器）
 
@@ -76,6 +82,7 @@
   模块本身不发起网络请求，也不得新增自动下载 / 静默安装能力。
 - 管理器只把 `update.json` 中更大的 `versionCode` 视为可用更新；发版时必须同步更新
   `module.prop`、`update.json`、`CHANGELOG.md` 后再打 tag。
+- APatch 对带 `update` 标记（已安装更新待重启）的模块会跳过 `checkModuleUpdate`；安装/升级后需重启再验证更新提示。
 - 仓库尚未创建或 Release 未发布时，管理器查询 `update.json` 失败属于预期，不要为此放宽校验。
 
 ## 测试与验证
@@ -92,7 +99,7 @@ npm run test:webui        # 全部断言应通过，最后输出 RESULT pass=N f
 npm run shots:webui       # 截图到 tests/webui/shots/（忽略提交）
 
 # 构建校验
-python scripts/build.py --tag v1.0.0
+python scripts/build.py --tag v1.0.2
 ```
 
 真机测试（有 adb + 已 root 的 APatch/KernelSU 设备时）：

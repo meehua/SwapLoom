@@ -50,6 +50,8 @@
 - **设置**：开机自动应用、`swappiness`、外观主题、模块与环境信息、内核能力探测、运行日志。
 
 破坏性操作（释放 ZRAM、停用 Loop Swap、删除交换文件）以及会触发 `swapoff` 的重配置都会先弹出确认并说明后果。
+耗时的应用/重配置在后台执行：页面顶部显示进度与用时，期间可以切换页面、刷新状态，完成后自动刷新结果；
+重新打开 WebUI 也会接续显示仍在运行的任务。
 
 ## 模块更新（由 root 管理器管理）
 
@@ -77,6 +79,8 @@ SwapLoom 不在 WebUI 里自己实现更新检测，而是遵循 Magisk / Kernel
 - WebUI 本身不发起任何网络请求，也不提供自动下载或静默安装。
 - 设备需能访问 `raw.githubusercontent.com`（获取 `update.json`）与 `github.com`（下载 Release 包和 `release-notes.md`）；
   网络受限时更新检测会失败，可手动下载 Release zip 在管理器里刷入。
+- 安装或更新模块后需按管理器提示重启；重启前模块目录带有 `update` 标记（`apd module list` 中 `update=true`），
+  APatch 会跳过该模块的更新检查，这是管理器自身的行为。重启后标记清除，刷新模块页即可检测新版本。
 - 仓库尚未创建或首个 Release 未发布时，管理器查询 `update.json` 会失败，这是预期行为。
 
 ## 工作原理与数据位置
@@ -91,6 +95,7 @@ SwapLoom 不在 WebUI 里自己实现更新检测，而是遵循 Magisk / Kernel
 | `boot-status` | 最近一次开机/手动应用结果（WebUI 概览展示） |
 | `swaploom.log` | 滚动运行日志（超过 256 KB 轮转，WebUI 读取最近 120 行） |
 | `.lock.d/` | 原子目录锁（避免并发操作互相踩踏） |
+| `job.state` / `job.out` / `job.err` | 最近一次后台耗时任务的状态与输出（用于 WebUI 轮询与排查） |
 
 **为什么配置不会随模块升级丢失？**
 
@@ -127,6 +132,8 @@ sh $S api zram_release                 # 手动释放 ZRAM（swapoff + reset）
 sh $S api loop_apply  <size_mb> <prio> <0|1>
 sh $S api loop_purge                   # 停用 Loop Swap 并删除交换文件
 sh $S api settings_save <auto_apply 0|1> <swappiness 0-100>
+sh $S api job_start <zram_apply|zram_compact|zram_release|loop_apply|loop_purge> [args...]
+sh $S api job_status                   # 查询后台任务状态与结果
 
 sh $S boot                             # 立即应用已保存配置
 sh $S logs                             # 查看最近日志
@@ -134,7 +141,9 @@ sh $S init                             # 初始化配置（已有配置则保留
 ```
 
 所有 `api` 调用需要 root，成功返回 `ok=1`，失败返回 `ok=0` 与 `message=原因`。
-所有 API 都在全局锁内串行执行，模块本身不发起网络请求。
+`status`、`job_status` 与 `job_start` 快速返回、不占全局锁；实际写操作（包括后台 worker 内的操作）在全局锁内串行执行，
+同一时间只允许一个后台耗时任务。WebUI 的耗时操作通过 `job_start` / `job_status` 执行，直接调用上面的同步 API 仍可用于脚本或排查。
+模块本身不发起网络请求。
 
 ## 开发与测试
 
@@ -167,7 +176,7 @@ sh $S init                             # 初始化配置（已有配置则保留
 # 安装 WebUI 测试依赖（Playwright；已有环境可通过 NODE_PATH 复用）
 npm install
 
-# WebUI 交互回归（81 项断言）与截图
+# WebUI 交互回归（90 项断言）与截图
 npm run test:webui
 npm run shots:webui          # 截图输出到 tests/webui/shots/（已 gitignore）
 
@@ -219,5 +228,7 @@ git push origin v1.0.0                                         # 触发首次 Re
 - **不要与其他 ZRAM / Swap 控制器（如 Scene 的 `scene_swap_controller`、其他 swap 模块）同时启用**，它们会互相 `swapoff` / 重置 ZRAM 造成冲突。
 - 创建或回退交换文件会占用 `/data` 空间（默认 2 GB，创建时预留约 256 MB 余量）；空间不足时安装脚本会自动缩小或关闭 Loop Swap。
 - 内存非常紧张时 `swapoff`（重配置、释放、停用）可能失败；失败不会破坏现有状态，先腾出内存再试。
+- 改变 Loop Swap 容量/优先级或停用会先 `swapoff`；已换出页面较多时，内核可能需要数分钟才能把它们换回内存，
+  期间任务在后台运行并在 WebUI 顶部显示进度，请等待完成且不要重启设备。
 - 卸载模块会停用 Loop Swap、删除交换文件并清理 `/data/adb/swaploom`；ZRAM 不在卸载时强制停机，重启后由系统接管。
 - Magisk 没有内置 WebUI 容器，可配合 KsuWebUI、WebUI X 或 MMRL 打开本模块的 `webroot/index.html`。
