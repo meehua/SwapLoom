@@ -13,6 +13,10 @@ STATE_FILE="$DATA_DIR/loop.state"
 BOOT_STATUS_FILE="$DATA_DIR/boot-status"
 LOOP_FILE="$DATA_DIR/swapfile.img"
 LOCK_DIR="$DATA_DIR/.lock.d"
+JOB_DIR="$DATA_DIR/.job.d"
+JOB_STATE_FILE="$DATA_DIR/job.state"
+JOB_OUT_FILE="$DATA_DIR/job.out"
+JOB_ERR_FILE="$DATA_DIR/job.err"
 LOCK_HELD=0
 
 ERR_MSG=""
@@ -1016,6 +1020,163 @@ sc_write_boot_status() {
     printf '%s\n' "$(sc_oneline "$1")" > "$_tmp" 2>/dev/null && mv -f "$_tmp" "$BOOT_STATUS_FILE" 2>/dev/null || rm -f "$_tmp" 2>/dev/null
 }
 
+
+# ---------------------------------------------------------------------------
+# Background jobs (long swapoff / reconfiguration must not block WebUI)
+# ---------------------------------------------------------------------------
+
+sc_job_state_write() {
+    _js_state=$1; _js_action=$2; _js_started=$3; _js_finished=$4
+    _js_ok=$5; _js_rc=$6; _js_msg=$7; _js_id=$8
+    _tmp="$JOB_STATE_FILE.tmp.$$"
+    {
+        printf 'JOB_ID=%s\n' "$(sc_oneline "$_js_id")"
+        printf 'JOB_ACTION=%s\n' "$(sc_oneline "$_js_action")"
+        printf 'JOB_STATE=%s\n' "$(sc_oneline "$_js_state")"
+        printf 'JOB_STARTED=%s\n' "$(sc_oneline "$_js_started")"
+        printf 'JOB_FINISHED=%s\n' "$(sc_oneline "$_js_finished")"
+        printf 'JOB_OK=%s\n' "$(sc_oneline "$_js_ok")"
+        printf 'JOB_RC=%s\n' "$(sc_oneline "$_js_rc")"
+        printf 'JOB_MESSAGE=%s\n' "$(sc_oneline "$_js_msg")"
+    } > "$_tmp" 2>/dev/null || { rm -f "$_tmp" 2>/dev/null; return 1; }
+    chmod 600 "$_tmp" 2>/dev/null || true
+    mv -f "$_tmp" "$JOB_STATE_FILE" 2>/dev/null || { rm -f "$_tmp" 2>/dev/null; return 1; }
+    return 0
+}
+
+sc_job_field() {
+    awk -v k="$1" 'index($0, k "=") == 1 { print substr($0, length(k) + 2); exit }' "$JOB_STATE_FILE" 2>/dev/null
+}
+
+sc_job_guard_alive() {
+    [ -d "$JOB_DIR" ] || return 1
+    if [ -f "$JOB_DIR/pid" ]; then
+        _jgp=$(tr -d ' \r\n' < "$JOB_DIR/pid" 2>/dev/null)
+        case "$_jgp" in
+            ''|*[!0-9]*) ;;
+            *) kill -0 "$_jgp" 2>/dev/null && return 0 ;;
+        esac
+    fi
+    _jga=$(stat -c %Y "$JOB_DIR" 2>/dev/null) || return 1
+    _jgn=$(date +%s 2>/dev/null) || return 1
+    case "$_jga$_jgn" in ''|*[!0-9]*) return 1 ;; esac
+    [ $((_jgn - _jga)) -lt 5 ]
+}
+
+api_job_start() {
+    _act=${1:-}
+    [ $# -gt 0 ] && shift
+    case "$_act" in
+        zram_apply|zram_compact|zram_release|loop_apply|loop_purge) ;;
+        *) emit_err "不支持的后台操作: ${_act:-空}"; return 1 ;;
+    esac
+    if [ -d "$JOB_DIR" ]; then
+        if sc_job_guard_alive; then
+            emit_err "另一个耗时操作正在进行，请等待完成"
+            return 1
+        fi
+        rm -rf "$JOB_DIR" 2>/dev/null || true
+    fi
+    mkdir "$JOB_DIR" 2>/dev/null || { emit_err "另一个耗时操作正在进行，请等待完成"; return 1; }
+    chmod 700 "$JOB_DIR" 2>/dev/null || true
+    _started=$(date +%s 2>/dev/null)
+    case "$_started" in ''|*[!0-9]*) _started=0 ;; esac
+    _jid="${_started}-$$"
+    printf '%s\n' "$_jid" > "$JOB_DIR/id" 2>/dev/null || true
+    printf '%s\n' "$_act" > "$JOB_DIR/action" 2>/dev/null || true
+    printf '%s\n' "$_started" > "$JOB_DIR/started" 2>/dev/null || true
+    if ! sc_job_state_write running "$_act" "$_started" 0 0 0 "正在处理" "$_jid"; then
+        rm -rf "$JOB_DIR" 2>/dev/null
+        emit_err "无法写入后台任务状态"
+        return 1
+    fi
+    # Fully detach stdio so the caller (APatch/KernelSU exec pipe) returns now.
+    sh "$0" __job "$_act" "$@" </dev/null >/dev/null 2>&1 &
+    _wpid=$!
+    [ -d "$JOB_DIR" ] && printf '%s\n' "$_wpid" > "$JOB_DIR/pid" 2>/dev/null
+    emit_ok "已开始处理" job_state=running job_action="$_act" job_started="$_started"
+    return 0
+}
+
+api_job_status() {
+    if [ ! -f "$JOB_STATE_FILE" ]; then
+        emit_ok "当前没有后台任务" job_state=idle
+        return 0
+    fi
+    _state=$(sc_job_field JOB_STATE)
+    [ -n "$_state" ] || _state=idle
+    _action=$(sc_job_field JOB_ACTION)
+    _started=$(sc_job_field JOB_STARTED)
+    _finished=$(sc_job_field JOB_FINISHED)
+    _ok=$(sc_job_field JOB_OK)
+    _rc=$(sc_job_field JOB_RC)
+    _msg=$(sc_job_field JOB_MESSAGE)
+    _jid=$(sc_job_field JOB_ID)
+    _now=$(date +%s 2>/dev/null)
+    case "$_now" in ''|*[!0-9]*) _now=0 ;; esac
+    if [ "$_state" = "running" ] && ! sc_job_guard_alive; then
+        _msg="后台任务意外中断（进程已退出）"
+        _finished=$_now
+        _ok=0; _rc=1; _state=error
+        sc_job_state_write "$_state" "$_action" "$_started" "$_finished" "$_ok" "$_rc" "$_msg" "$_jid" 2>/dev/null || true
+        rm -rf "$JOB_DIR" 2>/dev/null
+    fi
+    case "$_started" in ''|*[!0-9]*) _started=0 ;; esac
+    _elapsed=$((_now - _started))
+    [ "$_elapsed" -ge 0 ] || _elapsed=0
+    case "$_state" in
+        running)
+            emit_ok "正在处理…" job_state=running job_ok=0 job_action="$_action" job_started="$_started" job_elapsed="$_elapsed" ;;
+        success)
+            [ -n "$_msg" ] || _msg="操作已完成"
+            emit_ok "$_msg" job_state=success job_ok=1 job_action="$_action" job_started="$_started" job_finished="$_finished" job_elapsed="$_elapsed" job_rc="$_rc" ;;
+        error)
+            [ -n "$_msg" ] || _msg="操作失败"
+            emit_ok "$_msg" job_state=error job_ok=0 job_action="$_action" job_started="$_started" job_finished="$_finished" job_elapsed="$_elapsed" job_rc="$_rc" ;;
+        *)
+            emit_ok "当前没有后台任务" job_state=idle ;;
+    esac
+    return 0
+}
+
+cmd_job_worker() {
+    trap '' HUP
+    umask 077
+    _act=${1:-}
+    [ $# -gt 0 ] && shift
+    if [ -d "$JOB_DIR" ]; then
+        printf '%s\n' "$$" > "$JOB_DIR/pid" 2>/dev/null || true
+    fi
+    if [ "$(id -u)" = "0" ]; then
+        sh "$0" api "$_act" "$@" > "$JOB_OUT_FILE" 2> "$JOB_ERR_FILE" < /dev/null
+        _rc=$?
+    else
+        printf 'ok=0\nmessage=需要 root 权限\n' > "$JOB_OUT_FILE" 2>/dev/null || true
+        : > "$JOB_ERR_FILE" 2>/dev/null || true
+        _rc=1
+    fi
+    _jok=$(awk -F= '$1 == "ok" { print $2; exit }' "$JOB_OUT_FILE" 2>/dev/null)
+    _jmsg=$(awk 'index($0, "message=") == 1 { print substr($0, 9); exit }' "$JOB_OUT_FILE" 2>/dev/null)
+    if [ -z "$_jmsg" ]; then
+        _jmsg=$(tail -n 1 "$JOB_ERR_FILE" 2>/dev/null | tr -d '\r')
+    fi
+    [ -n "$_jmsg" ] || _jmsg="操作失败（退出码 $_rc）"
+    _rec_action=$(sc_job_field JOB_ACTION)
+    _rec_started=$(sc_job_field JOB_STARTED)
+    _rec_id=$(sc_job_field JOB_ID)
+    _finished=$(date +%s 2>/dev/null)
+    case "$_finished" in ''|*[!0-9]*) _finished=0 ;; esac
+    if [ "$_rc" -eq 0 ] && [ "$_jok" = "1" ]; then
+        _state=success; _ok=1
+    else
+        _state=error; _ok=0
+    fi
+    sc_job_state_write "$_state" "${_rec_action:-$_act}" "${_rec_started:-0}" "$_finished" "$_ok" "$_rc" "$_jmsg" "${_rec_id:-}" 2>/dev/null || true
+    chmod 600 "$JOB_OUT_FILE" "$JOB_ERR_FILE" 2>/dev/null || true
+    rm -rf "$JOB_DIR" 2>/dev/null
+    return 0
+}
+
 # ---------------------------------------------------------------------------
 # API implementation
 # ---------------------------------------------------------------------------
@@ -1317,17 +1478,35 @@ api_settings_save() {
 
 cmd_api() {
     sc_ensure_dirs || { emit_err "$ERR_MSG"; return 1; }
-    sc_rotate_log
     if [ "$(id -u)" != "0" ]; then emit_err "需要 root 权限"; return 1; fi
     _act=${1:-}
-    _wait=60
-    [ "$_act" = "status" ] && _wait=20
-    if ! sc_lock "$_wait"; then emit_err "$ERR_MSG"; return 1; fi
+    # Read-only polling endpoints never take the global lock, so the WebUI can
+    # stay responsive and report progress while a background job holds it.
+    case "$_act" in
+        status)
+            sc_load_config
+            shift
+            api_status "$@"
+            return $?
+            ;;
+        job_status)
+            shift
+            api_job_status "$@"
+            return $?
+            ;;
+        job_start)
+            shift
+            api_job_start "$@"
+            return $?
+            ;;
+    esac
+
+    sc_rotate_log
+    if ! sc_lock 60; then emit_err "$ERR_MSG"; return 1; fi
     if ! sc_ensure_config; then emit_err "$ERR_MSG"; return 1; fi
 
     [ $# -gt 0 ] && shift
     case "$_act" in
-        status) api_status ;;
         zram_apply) api_zram_apply "$@" ;;
         zram_compact) api_zram_compact "$@" ;;
         zram_release) api_zram_release "$@" ;;
@@ -1464,5 +1643,6 @@ case "${1:-}" in
     boot) cmd_boot ;;
     uninstall) cmd_uninstall ;;
     logs) cmd_logs ;;
+    __job) shift; cmd_job_worker "$@" ;;
     *) usage; exit 2 ;;
 esac
