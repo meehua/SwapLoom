@@ -205,6 +205,8 @@
     kv: null, raw: null, model: null,
     tab: 'overview',
     busy: false,
+    job: null,
+    jobChecked: false,
     everLoaded: false,
     dirty: { zram: false, loop: false, settings: false },
     zramAlgo: 'lz4',
@@ -1159,7 +1161,7 @@
   // ---------------------------------------------------------------------------
 
   function syncButtons() {
-    var m = S.model, busy = S.busy;
+    var m = S.model, busy = S.busy || !!S.job;
     var z = m ? m.zram : null;
     var canCompact = !!(m && m.caps.compact && z.exists && z.disksize > 0);
     var canRelease = !!(m && z.exists && (z.active || z.disksize > 0));
@@ -1265,7 +1267,7 @@
   }
 
   async function runAction(fn, btn) {
-    if (S.busy) return false;
+    if (S.busy || S.job) return false;
     S.busy = true;
     document.body.classList.add('is-busy');
     if (btn) { btn.classList.add('is-loading'); btn.setAttribute('aria-busy', 'true'); }
@@ -1291,16 +1293,132 @@
     toast(text, warn ? 'warn' : 'success', warn ? 6500 : 3800);
   }
 
+  var JOB_LABELS = {
+    zram_apply: '正在应用 ZRAM 配置',
+    zram_compact: '正在压缩整理 ZRAM',
+    zram_release: '正在释放 ZRAM 内容',
+    loop_apply: '正在应用 Loop Swap 配置',
+    loop_purge: '正在删除交换文件'
+  };
+
+  function sleep(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
+  function updateJobNotice() {
+    var el = $('#busyNotice'), txt = $('#busyNoticeText');
+    if (!el || !txt || !S.job) return;
+    var label = S.job.label || JOB_LABELS[S.job.action] || '正在处理';
+    var secs = Math.max(0, Math.floor(Date.now() / 1000) - num(S.job.startedAt, 0));
+    txt.textContent = label + (secs >= 1 ? ' · 已用时 ' + secs + 's' : '');
+    el.hidden = false;
+  }
+
+  function hideJobNotice() {
+    var el = $('#busyNotice');
+    if (el) el.hidden = true;
+  }
+
+  async function waitJob() {
+    var errCount = 0;
+    for (;;) {
+      if (!S.job) return null;
+      updateJobNotice();
+      var kv;
+      try {
+        kv = await apiCall('job_status', [], 10000);
+        errCount = 0;
+      } catch (e) {
+        errCount++;
+        if (errCount >= 4) throw e;
+        await sleep(900);
+        continue;
+      }
+      var st = kv.job_state || 'idle';
+      if (st === 'success' || st === 'error') return kv;
+      if (st === 'idle') return { job_ok: '0', message: '后台任务状态丢失，请刷新确认' };
+      await sleep(800);
+    }
+  }
+
+  async function watchJob(job, opts) {
+    opts = opts || {};
+    S.job = job;
+    syncButtons();
+    updateJobNotice();
+    try {
+      var kv = await waitJob();
+      if (!kv) throw new Error('后台任务状态丢失，请刷新确认');
+      if (kv.job_ok !== '1') throw new Error(kv.message || '操作失败');
+      if (opts.onSuccess) {
+        try { opts.onSuccess(kv); } catch (e) { /* ignore local callback errors */ }
+      }
+      S.job = null;
+      hideJobNotice();
+      successToastFor(kv.message, opts.fallback || '操作已完成');
+      await loadStatus({ silent: true, force: true });
+      return true;
+    } catch (err) {
+      S.job = null;
+      hideJobNotice();
+      toast((err && err.message) ? err.message : String(err), 'error', 7000);
+      try { await loadStatus({ silent: true, force: true }); } catch (e) { /* ignore */ }
+      return false;
+    } finally {
+      S.job = null;
+      hideJobNotice();
+      syncButtons();
+    }
+  }
+
+  async function runJob(action, args, btn, opts) {
+    opts = opts || {};
+    if (S.busy || S.job) return false;
+    S.busy = true;
+    document.body.classList.add('is-busy');
+    if (btn) { btn.classList.add('is-loading'); btn.setAttribute('aria-busy', 'true'); }
+    syncButtons();
+    var startKv = null;
+    try {
+      startKv = await apiCall('job_start', [action].concat(args || []), 15000);
+    } catch (err) {
+      toast((err && err.message) ? err.message : String(err), 'error', 7000);
+    } finally {
+      S.busy = false;
+      document.body.classList.remove('is-busy');
+      if (btn) { btn.classList.remove('is-loading'); btn.removeAttribute('aria-busy'); }
+      syncButtons();
+    }
+    if (!startKv || startKv.job_state === 'idle') return false;
+    var job = {
+      action: action,
+      startedAt: num(startKv.job_started, Math.floor(Date.now() / 1000)),
+      label: opts.label || JOB_LABELS[action] || '正在处理'
+    };
+    return await watchJob(job, opts);
+  }
+
+  async function resumeJobIfAny() {
+    if (S.job || S.busy || !bridge) return;
+    try {
+      var kv = await apiCall('job_status', [], 10000);
+      if (kv.job_state !== 'running' || S.job) return;
+      var action = kv.job_action || '';
+      await watchJob({
+        action: action,
+        startedAt: num(kv.job_started, Math.floor(Date.now() / 1000)),
+        label: JOB_LABELS[action] || '正在处理'
+      }, { fallback: '操作已完成' });
+    } catch (e) { /* status polling will retry on next refresh */ }
+  }
+
   async function handleAction(action, btn) {
-    if (S.busy) return;
+    if (S.busy || S.job) return;
     var m = S.model;
     if (!m) return;
 
     if (action === 'zram-compact') {
-      await runAction(async function () {
-        var kv = await apiCall('zram_compact', [], 60000);
-        successToastFor(kv.message, '已触发 ZRAM 压缩整理');
-      }, btn);
+      await runJob('zram_compact', [], btn, { fallback: '已触发 ZRAM 压缩整理' });
       return;
     }
 
@@ -1314,10 +1432,7 @@
         tone: 'danger'
       });
       if (!yes) return;
-      await runAction(async function () {
-        var kv = await apiCall('zram_release', [], 120000);
-        successToastFor(kv.message, '已释放 ZRAM 内容');
-      }, btn);
+      await runJob('zram_release', [], btn, { fallback: '已释放 ZRAM 内容' });
       return;
     }
 
@@ -1332,11 +1447,10 @@
       });
       if (!yesStop) return;
       var wasDirtyStop = S.dirty.loop;
-      await runAction(async function () {
-        var kv = await apiCall('loop_apply', [m.cfg.loopSize, m.cfg.loopPriority, 0], 120000);
-        if (!wasDirtyStop) S.dirty.loop = false;
-        successToastFor(kv.message, '已停用 Loop Swap');
-      }, btn);
+      await runJob('loop_apply', [m.cfg.loopSize, m.cfg.loopPriority, 0], btn, {
+        fallback: '已停用 Loop Swap',
+        onSuccess: function () { if (!wasDirtyStop) S.dirty.loop = false; }
+      });
       return;
     }
 
@@ -1351,11 +1465,10 @@
       });
       if (!yesPurge) return;
       var wasDirtyPurge = S.dirty.loop;
-      await runAction(async function () {
-        var kv = await apiCall('loop_purge', [], 120000);
-        if (!wasDirtyPurge) S.dirty.loop = false;
-        successToastFor(kv.message, '已删除交换文件');
-      }, btn);
+      await runJob('loop_purge', [], btn, {
+        fallback: '已删除交换文件',
+        onSuccess: function () { if (!wasDirtyPurge) S.dirty.loop = false; }
+      });
       return;
     }
 
@@ -1373,7 +1486,7 @@
 
   async function onZramSubmit(e) {
     if (e) e.preventDefault();
-    if (S.busy) return;
+    if (S.busy || S.job) return;
     var m = S.model;
     if (!m) return;
     var v = validateZramForm();
@@ -1406,16 +1519,15 @@
       if (!yesRe) return;
     }
 
-    await runAction(async function () {
-      var kv = await apiCall('zram_apply', [f.size, f.algo, f.prio, f.mem, f.enabled, f.dev], 180000);
-      S.dirty.zram = false;
-      successToastFor(kv.message, 'ZRAM 配置已应用');
-    }, $('#zramApplyBtn'));
+    await runJob('zram_apply', [f.size, f.algo, f.prio, f.mem, f.enabled, f.dev], $('#zramApplyBtn'), {
+      fallback: 'ZRAM 配置已应用',
+      onSuccess: function () { S.dirty.zram = false; }
+    });
   }
 
   async function onLoopSubmit(e) {
     if (e) e.preventDefault();
-    if (S.busy) return;
+    if (S.busy || S.job) return;
     var m = S.model;
     if (!m) return;
     var v = validateLoopForm();
@@ -1446,16 +1558,15 @@
       if (!yesRe) return;
     }
 
-    await runAction(async function () {
-      var kv = await apiCall('loop_apply', [f.size, f.prio, f.enabled], 180000);
-      S.dirty.loop = false;
-      successToastFor(kv.message, 'Loop Swap 配置已应用');
-    }, $('#loopApplyBtn'));
+    await runJob('loop_apply', [f.size, f.prio, f.enabled], $('#loopApplyBtn'), {
+      fallback: 'Loop Swap 配置已应用',
+      onSuccess: function () { S.dirty.loop = false; }
+    });
   }
 
   async function onSettingsSubmit(e) {
     if (e) e.preventDefault();
-    if (S.busy) return;
+    if (S.busy || S.job) return;
     var m = S.model;
     if (!m) return;
     var f = readSettingsForm();
@@ -1502,6 +1613,10 @@
         switchTab(S.tab, { updateHash: false, instant: true, noScroll: true });
         hideBoot();
         ensureTimer();
+        if (!S.jobChecked) {
+          S.jobChecked = true;
+          resumeJobIfAny();
+        }
       } else if (!opts.silent) {
         toast('状态已刷新', 'success', 1800);
       }

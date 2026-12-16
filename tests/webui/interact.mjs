@@ -251,6 +251,27 @@ check('error toast shown', !!errToast, errToast);
 await page.waitForTimeout(500);
 check('state unchanged after error', (await text('#loopStatusPill')).includes('Loop 映射'));
 
+console.log('== async job UI ==');
+await page.evaluate(() => window.__stub.holdJob(2));
+await page.locator('#loopPresetChips [data-lsize="2048"]').click();
+await page.waitForTimeout(100);
+await page.locator('#loopApplyBtn').click();
+const aTitle = await confirmModal();
+check('async reconfig modal title', aTitle.includes('重新配置 Loop Swap'), aTitle);
+await page.waitForFunction(() => { const el = document.querySelector('#busyNotice'); return el && !el.hidden; }, null, { timeout: 2200 });
+check('busy notice visible while job running', !(await page.locator('#busyNotice').isHidden()));
+check('busy notice names action', (await text('#busyNoticeText')).includes('Loop Swap'), await text('#busyNoticeText'));
+check('apply disabled during job', await page.locator('#loopApplyBtn').isDisabled());
+await clickTab('settings');
+check('page responds while job running', (await page.locator('#view-settings').getAttribute('class')).includes('is-active'));
+await clickTab('loop');
+check('job notice persists across tabs', !(await page.locator('#busyNotice').isHidden()));
+const ajToast = await waitToast('Loop Swap 已应用：2048MB', 6000);
+check('async job toast', !!ajToast, ajToast);
+await page.waitForTimeout(500);
+check('busy notice hidden after job', await page.locator('#busyNotice').isHidden());
+check('async job result rendered', (await text('#loopStatFile')) === '2 GB', await text('#loopStatFile'));
+
 console.log('== logs refresh ==');
 await clickTab('settings');
 await page.locator('#logRefreshBtn').click();

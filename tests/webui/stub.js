@@ -12,6 +12,18 @@
   } catch (e) {}
   var scenario = qs.scenario || 'full';
   var failNext = null;
+  var job = null;
+  var jobHold = 0;
+  var JOB_ACTIONS = ['zram_apply', 'zram_compact', 'zram_release', 'loop_apply', 'loop_purge'];
+
+  function parseOut(text) {
+    var out = {};
+    String(text || '').split(/\r?\n/).forEach(function (line) {
+      var i = line.indexOf('=');
+      if (i > 0) out[line.slice(0, i)] = line.slice(i + 1);
+    });
+    return out;
+  }
 
   var state = {
     version: 'v1.0.0', versionCode: 10000,
@@ -103,16 +115,8 @@
     return lines.join('\n');
   }
 
-  function handle(cmd) {
-    var m = /api\s+([a-z_]+)(?:\s+(.*))?$/.exec(cmd);
-    if (/swaploom\s+logs\s*$/.test(cmd)) {
-      return { code: 0, stdout: logs, stderr: '' };
-    }
-    if (!m) return { code: 1, stdout: '', stderr: 'unknown command' };
-    var act = m[1];
-    var args = (m[2] || '').trim().split(/\s+/).filter(Boolean);
+  function runApiAction(act, args) {
     if (failNext === act) { failNext = null; return { code: 1, stdout: reply({ ok: 0, message: '模拟失败：' + act + ' 被拒绝' }), stderr: '' }; }
-
     if (act === 'status') return { code: 0, stdout: statusKV(), stderr: '' };
     if (act === 'zram_compact') {
       state.zCompacted += 2048;
@@ -153,6 +157,56 @@
     return { code: 1, stdout: reply({ ok: 0, message: '未知操作: ' + act }), stderr: '' };
   }
 
+  function handle(cmd) {
+    var m = /api\s+([a-z_]+)(?:\s+(.*))?$/.exec(cmd);
+    if (/swaploom\s+logs\s*$/.test(cmd)) {
+      return { code: 0, stdout: logs, stderr: '' };
+    }
+    if (!m) return { code: 1, stdout: '', stderr: 'unknown command' };
+    var act = m[1];
+    var args = (m[2] || '').trim().split(/\s+/).filter(Boolean);
+
+    if (act === 'job_start') {
+      var jobAct = args[0] || '';
+      if (JOB_ACTIONS.indexOf(jobAct) < 0) {
+        return { code: 1, stdout: reply({ ok: 0, message: '不支持的后台操作: ' + (jobAct || '空') }), stderr: '' };
+      }
+      if (job && job.state === 'running') {
+        return { code: 1, stdout: reply({ ok: 0, message: '另一个耗时操作正在进行，请等待完成' }), stderr: '' };
+      }
+      var started = Math.floor(Date.now() / 1000);
+      job = { action: jobAct, args: args.slice(1), state: 'running', startedAt: started, hold: jobHold, ok: 0, message: '', rc: 0 };
+      return { code: 0, stdout: reply({ ok: 1, message: '已开始处理', job_state: 'running', job_action: jobAct, job_started: started }), stderr: '' };
+    }
+
+    if (act === 'job_status') {
+      if (!job) return { code: 0, stdout: reply({ ok: 1, message: '当前没有后台任务', job_state: 'idle' }), stderr: '' };
+      if (job.state === 'running') {
+        if (job.hold > 0) {
+          job.hold--;
+          return { code: 0, stdout: reply({
+            ok: 1, message: '正在处理…', job_state: 'running', job_ok: 0,
+            job_action: job.action, job_started: job.startedAt, job_elapsed: 1
+          }), stderr: '' };
+        }
+        var res = runApiAction(job.action, job.args);
+        var kv = parseOut(res.stdout);
+        var ok = res.code === 0 && kv.ok === '1';
+        job.state = ok ? 'success' : 'error';
+        job.ok = ok ? 1 : 0;
+        job.rc = res.code;
+        job.message = kv.message || res.stderr || (ok ? '操作完成' : '操作失败');
+      }
+      return { code: 0, stdout: reply({
+        ok: 1, message: job.message, job_state: job.state, job_ok: job.ok,
+        job_action: job.action, job_started: job.startedAt, job_finished: job.startedAt + 1,
+        job_elapsed: 1, job_rc: job.rc
+      }), stderr: '' };
+    }
+
+    return runApiAction(act, args);
+  }
+
   window.ksu = {
     exec: function (cmd, optionsJson, callbackName) {
       setTimeout(function () {
@@ -167,6 +221,7 @@
   };
   window.__stub = {
     failNext: function (a) { failNext = a; },
+    holdJob: function (n) { jobHold = n; },
     state: state
   };
 })();
