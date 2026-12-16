@@ -16,7 +16,7 @@
 | --- | --- |
 | `module.prop` | 模块元信息（id / name / version / versionCode / updateJson / 图标） |
 | `customize.sh` | 安装时设置脚本权限、初始化配置 |
-| `service.sh` / `action.sh` / `uninstall.sh` | 开机自动应用 / 管理器 Action / 卸载清理 |
+| `service.sh` / `uninstall.sh` | 开机自动应用 / 卸载清理 |
 | `swaploom` | 后端主程序与全部 API |
 | `webroot/` | WebUI：`index.html`、`style.css`、`app.js`、`favicon.svg` |
 | `update.json` | root 管理器更新清单（Magisk / KernelSU / APatch 标准格式），必须与 `module.prop` 同步 |
@@ -82,7 +82,7 @@
 
 ```bash
 # 语法
-bash -n swaploom customize.sh service.sh action.sh uninstall.sh
+bash -n swaploom customize.sh service.sh uninstall.sh
 node --check webroot/app.js tests/webui/stub.js
 python -m py_compile scripts/build.py
 

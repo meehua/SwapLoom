@@ -32,7 +32,6 @@ RUNTIME_FILES = [
     "module.prop",
     "customize.sh",
     "service.sh",
-    "action.sh",
     "uninstall.sh",
     "swaploom",
     "icon/icon.png",

@@ -36,7 +36,7 @@
 2. 在 APatch / KernelSU 管理器的「模块 → 安装」中刷入（Magisk 使用「从本地安装」）。
    也可以在拥有 root 的终端里执行（APatch）：`apd module install /path/to/swaploom-vX.Y.Z.zip`。
 3. 安装脚本会按设备内存初始化 `/data/adb/swaploom/config.conf`，**重启后自动生效**。
-4. 在管理器模块页打开 **WebUI** 调整参数；模块页的 **Action** 按钮等同于立即执行一次「应用已保存配置」。
+4. 在管理器模块页打开 **WebUI** 调整参数，各分区的「应用」按钮会立即保存并生效。
 
 > 升级模块直接刷入新 zip 即可：程序在 `/data/adb/modules/swaploom`，配置、交换文件和数据在 `/data/adb/swaploom`，升级不会丢配置与交换文件。
 
@@ -88,7 +88,7 @@ SwapLoom 不在 WebUI 里自己实现更新检测，而是遵循 Magisk / Kernel
 | `config.conf` | 持久化配置（开关、容量、算法、优先级、`mem_limit`、`swappiness`），权限 `0600` |
 | `swapfile.img` | Loop Swap 交换文件（默认 2 GB，按 `/data` 可用空间自动取 1 GB / 2 GB 或关闭） |
 | `loop.state` | 上次附着的 loop 设备记录，用于校验与清理 |
-| `boot-status` | 最近一次 `boot` 应用结果（WebUI 概览 / Action 输出） |
+| `boot-status` | 最近一次开机/手动应用结果（WebUI 概览展示） |
 | `swaploom.log` | 滚动运行日志（超过 256 KB 轮转，WebUI 读取最近 120 行） |
 | `.lock.d/` | 原子目录锁（避免并发操作互相踩踏） |
 
@@ -145,7 +145,6 @@ sh $S init                             # 初始化配置（已有配置则保留
 ├── module.prop               # 模块元信息（id=swaploom，版本与图标）
 ├── customize.sh              # 安装时设置权限并初始化配置
 ├── service.sh                # late_start：开机自动应用
-├── action.sh                 # 管理器 Action：立即应用并输出 boot-status
 ├── uninstall.sh              # 卸载清理
 ├── swaploom                  # 后端主程序（POSIX shell）
 ├── webroot/                  # WebUI（index.html / style.css / app.js / favicon.svg）

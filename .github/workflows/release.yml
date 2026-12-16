@@ -22,7 +22,7 @@ jobs:
       - name: Syntax checks
         run: |
           set -euo pipefail
-          bash -n swaploom customize.sh service.sh action.sh uninstall.sh
+          bash -n swaploom customize.sh service.sh uninstall.sh
           node --check webroot/app.js
           node --check tests/webui/stub.js
           python3 -m py_compile scripts/build.py

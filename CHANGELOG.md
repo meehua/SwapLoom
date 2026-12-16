@@ -3,6 +3,14 @@
 本项目的重要变更记录在此处。版本号与 Git tag（`vX.Y.Z`）保持一致，
 `module.prop` 的 `versionCode` 按 `major*10000 + minor*100 + patch` 计算。
 
+## [v1.0.1] - 2026-12-16
+
+### Removed
+
+- 移除模块 Action 按钮（删除 `action.sh` 与 `module.prop` 中的 `actionIcon`）：
+  APatch 执行时日志窗口会随脚本结束立即关闭，内容不可读；该动作只是重复开机自动应用，
+  且与 WebUI 的应用/维护操作重叠，移除后避免误导。
+
 ## [v1.0.0] - 2026-12-16
 
 ### Added

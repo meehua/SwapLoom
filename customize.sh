@@ -16,7 +16,7 @@ fi
 ui_print "- 安装 SwapLoom：ZRAM & Loop Swap 管理器"
 ui_print "- 目标环境：Android API ${API:-?} / ${ARCH:-?}，内核 $(uname -r 2>/dev/null)"
 
-for _f in swaploom service.sh action.sh uninstall.sh customize.sh; do
+for _f in swaploom service.sh uninstall.sh customize.sh; do
     [ -f "$MODPATH/$_f" ] && set_perm "$MODPATH/$_f" 0 0 0755
 done
 [ -f "$MODPATH/module.prop" ] && set_perm "$MODPATH/module.prop" 0 0 0644
