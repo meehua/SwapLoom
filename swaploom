@@ -622,7 +622,7 @@ sc_zram_compact_core() {
     _rc=$?
     [ -n "$_out" ] && sc_log "zram$_dev compact: $_out"
     if [ "$_rc" -ne 0 ]; then ERR_MSG="触发 zram$_dev 压缩失败: $(sc_oneline "$_out")"; return 1; fi
-    RESULT_NOTE="已触发 ZRAM 压缩整理（compact）"
+    RESULT_NOTE="ZRAM 压缩整理已完成"
     return 0
 }
 
@@ -1389,6 +1389,30 @@ api_zram_apply() {
     return 0
 }
 
+api_zram_save() {
+    if [ $# -ne 6 ]; then emit_err "zram_save 需要 6 个参数"; return 1; fi
+    _size=$(sc_parse_range "$1" 64 65536) || { emit_err "ZRAM 大小必须在 64–65536 MB 之间"; return 1; }
+    _algo=$2
+    sc_valid_algo "$_algo" || { emit_err "压缩算法名称不合法"; return 1; }
+    _prio=$(sc_parse_range "$3" 0 32767) || { emit_err "优先级必须在 0–32767 之间"; return 1; }
+    _ml=$(sc_parse_range "$4" 0 65536) || { emit_err "mem_limit 必须在 0–65536 MB 之间"; return 1; }
+    if [ "$_ml" -gt "$_size" ]; then emit_err "mem_limit 不能大于 ZRAM 大小"; return 1; fi
+    case "$5" in 0|1) _enabled=$5 ;; *) emit_err "enabled 只能是 0 或 1"; return 1 ;; esac
+    _dev=$(sc_parse_range "$6" 0 31) || { emit_err "zram 设备编号不合法"; return 1; }
+
+    ZRAM_ENABLED=$_enabled; ZRAM_DEV=$_dev; ZRAM_SIZE_MB=$_size; ZRAM_ALGO=$_algo
+    ZRAM_PRIORITY=$_prio; ZRAM_MEM_LIMIT_MB=$_ml
+    if ! sc_write_config; then emit_err "$ERR_MSG"; return 1; fi
+    sc_log "ZRAM 配置已保存（等待重启应用）：enabled=$_enabled dev=$_dev size=${_size}MB algo=$_algo prio=$_prio mem_limit=${_ml}MB"
+    if [ "$AUTO_APPLY" = "1" ]; then
+        _msg="ZRAM 配置已保存，重启后自动应用；当前运行状态未改动"
+    else
+        _msg="ZRAM 配置已保存，但开机自动应用已关闭；当前运行状态未改动"
+    fi
+    emit_ok "$_msg" "action=zram_save" "restart_required=1" "auto_apply=$AUTO_APPLY"
+    return 0
+}
+
 api_zram_compact() {
     if [ $# -ne 0 ]; then emit_err "zram_compact 不接受参数"; return 1; fi
     if sc_zram_compact_core "$ZRAM_DEV"; then
@@ -1429,6 +1453,24 @@ api_loop_apply() {
     if ! sc_write_config; then emit_err "$ERR_MSG"; return 1; fi
     sc_log "Loop Swap 配置：enabled=$_enabled size=${_size}MB prio=$_prio"
     emit_ok "$RESULT_NOTE" "action=loop"
+    return 0
+}
+
+api_loop_save() {
+    if [ $# -ne 3 ]; then emit_err "loop_save 需要 3 个参数"; return 1; fi
+    _size=$(sc_parse_range "$1" 64 65536) || { emit_err "Swap 文件大小必须在 64–65536 MB 之间"; return 1; }
+    _prio=$(sc_parse_range "$2" 0 32767) || { emit_err "优先级必须在 0–32767 之间"; return 1; }
+    case "$3" in 0|1) _enabled=$3 ;; *) emit_err "enabled 只能是 0 或 1"; return 1 ;; esac
+
+    LOOP_ENABLED=$_enabled; LOOP_SIZE_MB=$_size; LOOP_PRIORITY=$_prio
+    if ! sc_write_config; then emit_err "$ERR_MSG"; return 1; fi
+    sc_log "Loop Swap 配置已保存（等待重启应用）：enabled=$_enabled size=${_size}MB prio=$_prio"
+    if [ "$AUTO_APPLY" = "1" ]; then
+        _msg="Loop Swap 配置已保存，重启后自动应用；当前运行状态未改动"
+    else
+        _msg="Loop Swap 配置已保存，但开机自动应用已关闭；当前运行状态未改动"
+    fi
+    emit_ok "$_msg" "action=loop_save" "restart_required=1" "auto_apply=$AUTO_APPLY"
     return 0
 }
 
@@ -1508,9 +1550,11 @@ cmd_api() {
     [ $# -gt 0 ] && shift
     case "$_act" in
         zram_apply) api_zram_apply "$@" ;;
+        zram_save) api_zram_save "$@" ;;
         zram_compact) api_zram_compact "$@" ;;
         zram_release) api_zram_release "$@" ;;
         loop_apply) api_loop_apply "$@" ;;
+        loop_save) api_loop_save "$@" ;;
         loop_purge) api_loop_purge "$@" ;;
         settings_save) api_settings_save "$@" ;;
         *) emit_err "未知操作: ${_act:-空}" ;;

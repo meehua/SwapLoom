@@ -72,9 +72,16 @@ await page.waitForTimeout(500);
 
 console.log('== initial overview ==');
 check('title shows overview', (await text('#overviewContent')).includes('内存交换总览'));
-check('ring pct 60%', (await page.locator('#overviewContent .mem-ring-center b, .mem-ring b').first().innerText().catch(() => '')).length >= 0);
+check('memory used pct 60%', (await text('#memoryUsedPct')) === '60%');
 check('hero memory value', (await text('.memory-main b')).replace(/\s/g, '').startsWith('4.47'));
 check('swap pill 运行中', (await page.locator('#overviewContent').innerText()).includes('运行中'));
+check('overview has exactly two module summaries', await page.locator('#overviewContent .module-card').count() === 2);
+check('overview has no duplicate full swap diagnostics', await page.locator('#overviewContent .swaps-card').count() === 0);
+check('mobile uses bottom navigation', await page.locator('.dock').isVisible() && !(await page.locator('.tabs').isVisible()));
+check('no duplicate DOM ids', await page.evaluate(() => {
+  const ids = [...document.querySelectorAll('[id]')].map(el => el.id);
+  return ids.length === new Set(ids).size;
+}));
 
 console.log('== zram tab ==');
 await clickTab('zram');
@@ -97,7 +104,8 @@ check('dirty badge hidden after apply', !(await page.locator('#zramDirty').isVis
 
 console.log('== zram compact ==');
 await page.locator('#zramCompactBtn').click();
-check('compact toast', !!(await waitToast('已触发 ZRAM 压缩整理')));
+check('compact start toast is immediate', !!(await waitToast('已开始压缩整理 ZRAM')));
+check('compact completion toast', !!(await waitToast('ZRAM 压缩整理已完成')));
 check('modal not opened for compact', await page.locator('#modalBackdrop').isHidden());
 
 console.log('== zram release ==');
@@ -109,6 +117,7 @@ check('release toast', !!(await waitToast('已释放 zram0')));
 await page.waitForTimeout(500);
 const zText = await page.locator('#view-zram').innerText();
 check('zram pill shows 已释放', (await text('#zramStatusPill')).includes('已释放'), await text('#zramStatusPill'));
+check('release shows restart restore note', await page.locator('#zramRestartNote').isVisible());
 check('zram displayed 0 B / 0 B', zText.replace(/\s/g, '').includes('0B/0B'), zText.slice(0, 180));
 check('zramEnabled still checked', await page.locator('#zramEnabled').isChecked());
 await page.locator('#zramApplyBtn').click();
@@ -116,6 +125,7 @@ check('re-apply after release has no modal', await page.locator('#modalBackdrop'
 check('re-apply toast', !!(await waitToast('ZRAM 已应用：4096MB lz4')));
 await page.waitForTimeout(500);
 check('zram pill back to 运行中', (await text('#zramStatusPill')).includes('运行中'));
+check('restart note hidden after re-apply', await page.locator('#zramRestartNote').isHidden());
 
 console.log('== zram validation ==');
 await setInput('#zramSizeNum', '12');
@@ -125,6 +135,13 @@ check('invalid input marked', await page.locator('#zramSizeNum.is-invalid').coun
 await page.locator('#zramResetBtn').click();
 await page.waitForTimeout(100);
 check('reset restores 4096', await page.inputValue('#zramSizeNum') === '4096');
+check('mem_limit is a single real input', await page.locator('input#zramMemLimit').count() === 1);
+await setInput('#zramMemLimit', '256');
+check('mem_limit edit marks form dirty', await page.locator('#zramDirty').isVisible());
+await page.locator('#zramResetBtn').click();
+await page.waitForTimeout(100);
+check('mem_limit reset restores saved zero', await page.inputValue('#zramMemLimit') === '0');
+check('mem_limit runtime stat remains independent', (await page.locator('#zramMemLimitStat').textContent()) === '不限');
 
 console.log('== loop tab ==');
 await clickTab('loop');
@@ -226,6 +243,7 @@ check('info version v1.0.0', infoText.includes('v1.0.0'));
 check('info framework APatch', infoText.includes('APatch'));
 check('info kernel shown', infoText.includes('4.19.325'));
 check('caps row has 5 caps', await page.locator('#capRow .cap').count() === 5);
+check('full swap diagnostics moved to settings', (await text('#swapDiagnostics')).includes('/dev/block/zram0') && (await text('#swapDiagnostics')).includes('/dev/block/loop32'));
 
 console.log('== theme ==');
 const t0 = await page.evaluate(() => document.documentElement.dataset.theme);
@@ -251,8 +269,8 @@ check('error toast shown', !!errToast, errToast);
 await page.waitForTimeout(500);
 check('state unchanged after error', (await text('#loopStatusPill')).includes('Loop 映射'));
 
-console.log('== async job UI ==');
-await page.evaluate(() => window.__stub.holdJob(2));
+console.log('== async job UI and continuous editing ==');
+await page.evaluate(() => window.__stub.holdJob(12));
 await page.locator('#loopPresetChips [data-lsize="2048"]').click();
 await page.waitForTimeout(100);
 await page.locator('#loopApplyBtn').click();
@@ -261,22 +279,102 @@ check('async reconfig modal title', aTitle.includes('重新配置 Loop Swap'), a
 await page.waitForFunction(() => { const el = document.querySelector('#busyNotice'); return el && !el.hidden; }, null, { timeout: 2200 });
 check('busy notice visible while job running', !(await page.locator('#busyNotice').isHidden()));
 check('busy notice names action', (await text('#busyNoticeText')).includes('Loop Swap'), await text('#busyNoticeText'));
-check('apply disabled during job', await page.locator('#loopApplyBtn').isDisabled());
+check('apply stays enabled during job', !(await page.locator('#loopApplyBtn').isDisabled()));
 await clickTab('settings');
 check('page responds while job running', (await page.locator('#view-settings').getAttribute('class')).includes('is-active'));
 await clickTab('loop');
 check('job notice persists across tabs', !(await page.locator('#busyNotice').isHidden()));
-const ajToast = await waitToast('Loop Swap 已应用：2048MB', 6000);
+
+await clickTab('zram');
+await setInput('#zramSizeNum', '5120');
+await page.locator('#zramApplyBtn').click();
+await confirmModal();
+check('second partition can be queued', !!(await waitToast('ZRAM 配置已加入队列')));
+check('queued form remains editable', !(await page.locator('#zramSizeNum').isDisabled()));
+await setInput('#zramSizeNum', '6144');
+await page.locator('#zramApplyBtn').click();
+await confirmModal();
+check('latest queued config replaces older one', !!(await waitToast('只保留最新提交')));
+check('queue notice has one pending config', (await text('#busyNoticeText')).includes('待执行 1 项'), await text('#busyNoticeText'));
+
+await clickTab('settings');
+if (!(await page.locator('#settingsAuto').isChecked())) await page.locator('#settingsAuto').click();
+await setInput('#swappinessRange', '90');
+await page.locator('#settingsSaveBtn').click();
+check('settings can queue behind device jobs', !!(await waitToast('设置已加入保存队列')));
+await clickTab('loop');
+check('queue notice counts both pending operations', (await text('#busyNoticeText')).includes('待执行 2 项'), await text('#busyNoticeText'));
+const ajToast = await waitToast('Loop Swap 已应用：2048MB', 15000);
 check('async job toast', !!ajToast, ajToast);
-await page.waitForTimeout(500);
-check('busy notice hidden after job', await page.locator('#busyNotice').isHidden());
+check('latest queued zram config applied', !!(await waitToast('ZRAM 已应用：6144MB lz4', 15000)));
+await page.waitForFunction(() => window.__stub.state.zSize === 6144 && window.__stub.state.swap === 90, null, { timeout: 10000 });
+await page.waitForFunction(() => { const el = document.querySelector('#busyNotice'); return el && el.hidden; }, null, { timeout: 5000 });
+check('busy notice hidden after queue drains', await page.locator('#busyNotice').isHidden());
 check('async job result rendered', (await text('#loopStatFile')) === '2 GB', await text('#loopStatFile'));
+check('queued settings applied', await page.evaluate(() => window.__stub.state.auto === 1 && window.__stub.state.swap === 90));
 
 console.log('== logs refresh ==');
 await clickTab('settings');
 await page.locator('#logRefreshBtn').click();
 await page.waitForTimeout(400);
 check('log view still populated', (await text('#logView')).includes('loop: swapon'));
+
+console.log('== save for reboot without swapoff ==');
+await clickTab('zram');
+const zRuntimeBeforeSave = await page.evaluate(() => window.__stub.state.zDisksize);
+await setInput('#zramSizeNum', '5120');
+await page.locator('#zramSaveBtn').click();
+check('zram save-only opens no reconfig modal', await page.locator('#modalBackdrop').isHidden());
+check('zram save-only confirms reboot apply', !!(await waitToast('ZRAM 配置已保存，重启后自动应用')));
+await page.waitForTimeout(350);
+check('zram save-only persists target', await page.evaluate(() => window.__stub.state.zSize === 5120));
+check('zram save-only leaves runtime device unchanged', await page.evaluate(v => window.__stub.state.zDisksize === v, zRuntimeBeforeSave));
+check('zram save-only shows pending restart note', await page.locator('#zramRestartNote').isVisible());
+check('zram runtime snapshot still shows 6 GB', (await text('#zramTotalBig')).includes('6 GB'), await text('#zramTotalBig'));
+
+await clickTab('loop');
+const lRuntimeBeforeSave = await page.evaluate(() => window.__stub.state.fileBytes);
+await setInput('#loopSizeNum', '3072');
+await page.locator('#loopSaveBtn').click();
+check('loop save-only confirms reboot apply', !!(await waitToast('Loop Swap 配置已保存，重启后自动应用')));
+await page.waitForTimeout(350);
+check('loop save-only persists target', await page.evaluate(() => window.__stub.state.lSize === 3072));
+check('loop save-only leaves swapfile unchanged', await page.evaluate(v => window.__stub.state.fileBytes === v, lRuntimeBeforeSave));
+check('loop save-only shows pending restart note', await page.locator('#loopRestartNote').isVisible());
+check('loop runtime file still shows 2 GB', (await text('#loopStatFile')) === '2 GB', await text('#loopStatFile'));
+await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+await page.waitForTimeout(120);
+const mobileActions = await page.evaluate(() => {
+  const button = document.querySelector('#loopApplyBtn').getBoundingClientRect();
+  const dock = document.querySelector('.dock').getBoundingClientRect();
+  return { buttonBottom: button.bottom, dockTop: dock.top };
+});
+check('bottom navigation does not cover form actions', mobileActions.buttonBottom <= mobileActions.dockTop, mobileActions);
+
+console.log('== landscape busy notice ==');
+await clickTab('zram');
+const compactedBefore = await page.evaluate(() => window.__stub.state.zCompacted);
+await page.evaluate(() => window.__stub.holdJob(4));
+await page.locator('#zramCompactBtn').click();
+await page.waitForFunction(() => { const el = document.querySelector('#busyNotice'); return el && !el.hidden; }, null, { timeout: 2500 });
+await page.setViewportSize({ width: 915, height: 412 });
+await page.waitForTimeout(180);
+const landscapeLayout = await page.evaluate(() => {
+  const notice = document.querySelector('#busyNotice').getBoundingClientRect();
+  const header = document.querySelector('.topbar').getBoundingClientRect();
+  return { noticeTop: notice.top, noticeLeft: notice.left, noticeRight: notice.right, headerBottom: header.bottom, width: innerWidth };
+});
+check('landscape notice stays below topbar', landscapeLayout.noticeTop >= landscapeLayout.headerBottom, landscapeLayout);
+check('landscape notice stays inside viewport', landscapeLayout.noticeLeft >= 0 && landscapeLayout.noticeRight <= landscapeLayout.width, landscapeLayout);
+const railLayout = await page.evaluate(() => {
+  const rail = document.querySelector('.tabs').getBoundingClientRect();
+  const shell = document.querySelector('.shell').getBoundingClientRect();
+  return { railRight: rail.right, shellLeft: shell.left, railVisible: getComputedStyle(document.querySelector('.tabs')).display !== 'none' && rail.width > 0 };
+});
+check('landscape tablet uses navigation rail', railLayout.railVisible);
+check('navigation rail does not overlap content', railLayout.shellLeft >= railLayout.railRight, railLayout);
+await page.waitForFunction(v => window.__stub.state.zCompacted > v, compactedBefore, { timeout: 8000 });
+await page.waitForFunction(() => document.querySelector('#busyNotice').hidden, null, { timeout: 4000 });
 
 console.log('== console/page errors ==');
 check('no console/page errors', errors.length === 0, errors.slice(0, 5));

@@ -207,6 +207,8 @@
     busy: false,
     job: null,
     jobChecked: false,
+    operationQueue: [],
+    pumpingQueue: false,
     everLoaded: false,
     dirty: { zram: false, loop: false, settings: false },
     zramAlgo: 'lz4',
@@ -342,6 +344,31 @@
     return { label: m.cfg.loopEnabled ? '待创建' : '已停用', cls: 'neutral' };
   }
 
+  function zramConfigDiffers(m) {
+    if (!m.cfg.zramEnabled) return m.zram.active || m.zram.disksize > 0;
+    if (!m.zram.active) return true;
+    if (Math.round(m.zram.disksize / MB) !== m.cfg.zramSize) return true;
+    if (m.zram.algo !== m.cfg.zramAlgo || m.zram.swapPrio !== m.cfg.zramPriority) return true;
+    return m.caps.memLimit && Math.round(m.zram.memLimit / MB) !== m.cfg.zramMemLimit;
+  }
+
+  function loopConfigDiffers(m) {
+    if (!m.cfg.loopEnabled) return m.loop.active || m.loop.attached;
+    if (!m.loop.active) return true;
+    return Math.round(m.loop.fileBytes / MB) !== m.cfg.loopSize || m.loop.swapPrio !== m.cfg.loopPriority;
+  }
+
+  function syncRestartNote(sel, show, m) {
+    var el = $(sel);
+    if (!el) return;
+    el.hidden = !show;
+    if (!show) return;
+    var text = $('span', el);
+    if (text) text.textContent = m.cfg.autoApply === 1
+      ? '已保存配置与当前运行状态不同；若不立即应用，下次重启会按已保存配置处理。'
+      : '已保存配置与当前运行状态不同；开机自动应用目前关闭，需先开启才会在重启时处理。';
+  }
+
   // ---------------------------------------------------------------------------
   // Theme
   // ---------------------------------------------------------------------------
@@ -360,7 +387,7 @@
     var eff = dark ? 'dark' : 'light';
     document.documentElement.dataset.theme = eff;
     var meta = $('#themeColorMeta');
-    if (meta) meta.setAttribute('content', dark ? '#070d0b' : '#edf1ec');
+    if (meta) meta.setAttribute('content', dark ? '#0f1512' : '#f7faf7');
     var use = $('#themeToggleIcon');
     if (use) use.setAttribute('href', dark ? '#i-sun' : '#i-moon');
     var tb = $('#themeToggle');
@@ -562,8 +589,6 @@
     if (!m) return;
     var z = m.zram, lp = m.loop;
     var usedPct = m.memTotal > 0 ? clamp(m.memUsed / m.memTotal * 100, 0, 100) : 0;
-    var C = 2 * Math.PI * 64;
-    var dash = C * usedPct / 100;
 
     var groups = { zram: { size: 0, used: 0 }, loop: { size: 0, used: 0 }, other: { size: 0, used: 0 } };
     m.swaps.forEach(function (s) {
@@ -574,25 +599,6 @@
     var allUsed = groups.zram.used + groups.loop.used + groups.other.used;
     var swapPct = allSize > 0 ? clamp(allUsed / allSize * 100, 0, 100) : 0;
 
-    var segZ = allSize > 0 ? groups.zram.used / allSize * 100 : 0;
-    var segL = allSize > 0 ? groups.loop.used / allSize * 100 : 0;
-    var segO = allSize > 0 ? groups.other.used / allSize * 100 : 0;
-
-    var legend = '';
-    if (allSize <= 0) {
-      legend = '<div class="swap-empty">尚未启用交换空间。可在 ZRAM 或 SWAP 页完成配置，启用后这里会显示各区域的占用。</div>';
-    } else {
-      [['zram', 'ZRAM'], ['loop', 'Loop Swap']].forEach(function (pair) {
-        var k = pair[0], g = groups[k];
-        legend += '<div class="legend-row"><span class="legend-dot ' + k + '"></span><span class="name">' + pair[1] + '</span>' +
-          '<span class="vals"><b>' + esc(fmtBytes(g.used)) + '</b> / ' + esc(fmtBytes(g.size)) + '</span></div>';
-      });
-      if (groups.other.size > 0) {
-        legend += '<div class="legend-row"><span class="legend-dot other"></span><span class="name">其他 Swap</span>' +
-          '<span class="vals"><b>' + esc(fmtBytes(groups.other.used)) + '</b> / ' + esc(fmtBytes(groups.other.size)) + '</span></div>';
-      }
-    }
-
     var zs = zramStatus(m), ls = loopStatus(m);
     var zActive = z.active;
     var zUsedBase = zActive ? z.swapUsed : 0;
@@ -600,12 +606,10 @@
     var zPct = zTotalBase > 0 ? clamp(zUsedBase / zTotalBase * 100, 0, 100) : 0;
     var zStatsReady = z.exists && z.orig > 0;
     var zRatio = (z.orig > 0 && z.compr > 0) ? trimFixed(z.orig / z.compr, 2) + '×' : '—';
-    var zSaved = zStatsReady ? fmtBytes(Math.max(0, z.orig - z.memUsed)) : '—';
     var zMem = zStatsReady ? fmtBytes(z.memUsed) : '—';
-    var canCompact = m.caps.compact && z.exists && z.disksize > 0;
 
     var lUsed = lp.active ? lp.swapUsed : 0;
-    var lTotal = lp.active ? lp.swapTotal : (lp.fileExists ? lp.fileBytes : 0);
+    var lTotal = lp.active ? lp.swapTotal : 0;
     var lPct = lTotal > 0 ? clamp(lUsed / lTotal * 100, 0, 100) : 0;
     var lMode = lp.active ? (lp.mode === 'loop' ? 'Loop 映射' : '直接文件') : '—';
     var lDev = lp.device ? lp.device.split('/').pop() : (lp.active && lp.mode === 'direct' ? '直接文件' : '—');
@@ -619,100 +623,62 @@
         '<button class="btn ghost sm" type="button" data-action="open-logs">查看日志</button></div>';
     }
 
-    var rows = m.swaps.map(function (s) { return swapRowHtml(s, m); }).join('');
-    var swapsBody;
-    if (rows) {
-      swapsBody = '<div class="swap-list">' +
-        '<div class="swap-row swap-head"><span>设备</span><span>类型</span><span>已用 / 总量</span><span class="swap-prio">优先级</span></div>' +
-        rows + '</div>';
-    } else {
-      swapsBody = '<div class="empty"><span class="empty-ico"><svg class="icon"><use href="#i-swap"></use></svg></span>' +
-        '<b>当前没有活动的 Swap 区域</b><p>启用 ZRAM 或 Loop Swap 后，内核会把交换区域列在这里。</p>' +
-        '<div class="empty-actions"><button class="btn soft sm" type="button" data-tab="zram">配置 ZRAM</button>' +
-        '<button class="btn ghost sm" type="button" data-tab="loop">配置 Loop Swap</button></div></div>';
+    var otherSwaps = m.swaps.filter(function (s) { return !s.managed; });
+    var otherCard = '';
+    if (otherSwaps.length) {
+      otherCard = '<section class="card swaps-card" aria-label="其他 Swap">' +
+        '<div class="card-head"><div class="card-title"><span class="icon-box slate"><svg class="icon"><use href="#i-hard-drive"></use></svg></span>' +
+        '<div><h2>其他 Swap</h2><p>这些区域不由 SwapLoom 管理</p></div></div>' +
+        '<span class="pill neutral"><i class="dot"></i>' + otherSwaps.length + ' 个区域</span></div>' +
+        '<div class="swap-list">' + otherSwaps.map(function (s) { return swapRowHtml(s, m); }).join('') + '</div></section>';
     }
 
     var html =
       '<div class="view-head">' +
-        '<div><p class="eyebrow">DASHBOARD</p><h1>内存交换总览</h1>' +
-        '<p class="sub">实时读取内核 /proc 与 sysfs，查看内存、ZRAM 与 Loop Swap 的当前状态。</p></div>' +
-        '<div class="head-chips">' +
-          '<span class="head-chip"><svg class="icon"><use href="#i-shield"></use></svg>Root · uid ' + esc(m.uid) + '</span>' +
-          '<span class="head-chip accent"><svg class="icon"><use href="#i-cpu"></use></svg>' + esc(m.framework) + '</span>' +
-          '<span class="head-chip"><svg class="icon"><use href="#i-terminal"></use></svg>' + esc(bridge ? bridge.shortLabel : '未连接') + '</span>' +
-        '</div>' +
+        '<div><h1>内存交换总览</h1>' +
+        '<p class="sub">先看系统状态，再进入对应分区处理；详细诊断统一放在设置中。</p></div>' +
       '</div>' +
       bootAlert +
-      '<div class="overview-layout">' +
-        '<section class="card memory-card" aria-label="物理内存">' +
-          '<div class="hero-head"><span class="hero-eyebrow"><svg class="icon"><use href="#i-memory"></use></svg>DEVICE MEMORY</span>' +
-          '<span class="hero-chip">Android ' + esc(m.android) + ' · 内核 ' + esc(shortKernel(m.kernel)) + '</span></div>' +
-          '<div class="memory-body">' +
-            '<div class="mem-ring">' +
-              '<svg viewBox="0 0 160 160" aria-hidden="true"><defs><linearGradient id="memRingGrad" x1="0%" y1="0%" x2="100%" y2="100%">' +
-              '<stop offset="0%" stop-color="#a2f5d7"></stop><stop offset="100%" stop-color="#6fd0ff"></stop></linearGradient></defs>' +
-              '<circle class="ring-track" cx="80" cy="80" r="64"></circle>' +
-              '<circle class="ring-fill" cx="80" cy="80" r="64" stroke-dasharray="' + C.toFixed(2) + ' ' + C.toFixed(2) + '" stroke-dashoffset="' + (C - dash).toFixed(2) + '"></circle></svg>' +
-              '<div class="mem-ring-center"><b>' + Math.round(usedPct) + '%</b><span>已用</span></div>' +
-            '</div>' +
-            '<div class="memory-copy">' +
-              '<span class="label">物理内存 · 已用</span>' +
-              '<div class="memory-main"><b>' + esc(fmtBytes(m.memUsed)) + '</b><span>/ ' + esc(fmtBytes(m.memTotal)) + '</span></div>' +
-              '<div class="mem-chips"><span class="mem-chip"><i></i>可用 ' + esc(fmtBytes(m.memAvail)) + '</span>' +
-              '<span class="mem-chip ghost"><i></i>空闲 ' + esc(fmtBytes(m.memFree)) + '</span></div>' +
-            '</div>' +
+      '<section class="card summary-card" aria-label="系统内存摘要">' +
+        '<div class="summary-grid">' +
+          '<div class="summary-metric">' +
+            '<div class="summary-label"><span><svg class="icon"><use href="#i-memory"></use></svg>物理内存</span>' +
+            '<span class="pct" id="memoryUsedPct">' + Math.round(usedPct) + '%</span></div>' +
+            '<div class="memory-main"><b>' + esc(fmtBytes(m.memUsed)) + '</b><span>/ ' + esc(fmtBytes(m.memTotal)) + '</span></div>' +
+            '<div class="bar"><span class="bar-fill teal" style="width:' + usedPct.toFixed(1) + '%"></span></div>' +
+            '<div class="metric-caption"><span>可用 ' + esc(fmtBytes(m.memAvail)) + '</span><span>空闲 ' + esc(fmtBytes(m.memFree)) + '</span></div>' +
           '</div>' +
-        '</section>' +
-        '<section class="card swap-card" aria-label="交换空间">' +
-          '<div class="card-head"><div class="card-title"><span class="icon-box blue"><svg class="icon"><use href="#i-swap"></use></svg></span>' +
-          '<div><h2>交换空间</h2><p>ZRAM 与磁盘 Swap 的总体占用</p></div></div>' +
-          '<span class="pill ' + (allSize > 0 ? 'success' : 'neutral') + '"><i class="dot"></i>' + (allSize > 0 ? '已启用' : '未启用') + '</span></div>' +
-          '<div class="swap-total"><div class="big">' + esc(fmtBytes(allUsed)) + '<small>/ ' + esc(fmtBytes(allSize)) + '</small></div>' +
-          '<span class="pct">' + esc(fmtPct(swapPct)) + '</span></div>' +
-          '<div class="stack-bar" role="img" aria-label="Swap 已用 ' + esc(fmtBytes(allUsed)) + '，总量 ' + esc(fmtBytes(allSize)) + '">' +
-            '<span class="seg zram" style="width:' + segZ.toFixed(2) + '%"></span>' +
-            '<span class="seg loop" style="width:' + segL.toFixed(2) + '%"></span>' +
-            '<span class="seg other" style="width:' + segO.toFixed(2) + '%"></span>' +
+          '<div class="summary-metric">' +
+            '<div class="summary-label"><span><svg class="icon"><use href="#i-swap"></use></svg>全部 Swap</span>' +
+            '<span class="pct">' + esc(fmtPct(swapPct)) + '</span></div>' +
+            '<div class="memory-main"><b>' + esc(fmtBytes(allUsed)) + '</b><span>/ ' + esc(fmtBytes(allSize)) + '</span></div>' +
+            '<div class="bar"><span class="bar-fill blue" style="width:' + swapPct.toFixed(1) + '%"></span></div>' +
+            '<div class="metric-caption"><span>ZRAM ' + esc(fmtBytes(groups.zram.size)) + '</span><span>Loop ' + esc(fmtBytes(groups.loop.size)) + '</span></div>' +
           '</div>' +
-          '<div class="stack-legend">' + legend + '</div>' +
-          '<div class="swap-foot"><button class="btn soft sm" type="button" data-tab="zram"><svg class="icon"><use href="#i-layers"></use></svg>ZRAM 设置</button>' +
-          '<button class="btn ghost sm" type="button" data-tab="loop"><svg class="icon"><use href="#i-loop"></use></svg>Swap 设置</button></div>' +
-        '</section>' +
-        '<section class="card node-card" aria-label="ZRAM 摘要">' +
+        '</div>' +
+      '</section>' +
+      '<div class="module-grid">' +
+        '<section class="card module-card" aria-label="ZRAM 摘要">' +
           '<div class="node-head"><span class="icon-box teal"><svg class="icon"><use href="#i-layers"></use></svg></span>' +
           '<div class="node-info"><div class="node-title-row"><h2>ZRAM</h2>' + statusBadge(zs) + '</div>' +
-          '<span class="node-sub">zram' + esc(z.dev) + ' · ' + esc(z.exists ? (z.algo || m.cfg.zramAlgo) : (m.cfg.zramAlgo || '—')) + ' · 优先级 ' + esc(z.active ? z.swapPrio : m.cfg.zramPriority) + '</span></div></div>' +
-          '<div class="node-metric"><b>' + esc(fmtBytes(zUsedBase)) + '</b><span>/ ' + esc(fmtBytes(zTotalBase)) + ' 已用</span></div>' +
+          '<span class="node-sub">zram' + esc(z.dev) + ' · ' + esc(z.exists ? (z.algo || m.cfg.zramAlgo) : (m.cfg.zramAlgo || '—')) + '</span></div></div>' +
+          '<div class="module-metric"><span>当前 Swap 已用</span><div class="node-metric"><b>' + esc(fmtBytes(zUsedBase)) + '</b><span>/ ' + esc(fmtBytes(zTotalBase)) + '</span></div></div>' +
           '<div class="bar"><span class="bar-fill teal" style="width:' + zPct.toFixed(1) + '%"></span></div>' +
-          '<div class="node-stats">' +
-            '<div class="node-stat"><span>压缩比</span><b>' + esc(zRatio) + '</b></div>' +
-            '<div class="node-stat"><span>节省内存</span><b>' + esc(zSaved) + '</b></div>' +
-            '<div class="node-stat"><span>实际占用</span><b>' + esc(zMem) + '</b></div>' +
-          '</div>' +
-          '<div class="node-foot"><button class="btn ghost sm" type="button" data-tab="zram">管理 ZRAM<svg class="icon"><use href="#i-chevron"></use></svg></button><span class="spacer"></span>' +
-          '<button class="btn soft sm" type="button" data-action="zram-compact"' + ((S.busy || !canCompact) ? ' disabled' : '') + '><svg class="icon"><use href="#i-compress"></use></svg>压缩</button></div>' +
+          '<div class="module-meta"><span>压缩比<b>' + esc(zRatio) + '</b></span><span>物理占用<b>' + esc(zMem) + '</b></span>' +
+          '<span>优先级<b>' + esc(z.active ? z.swapPrio : '—') + '</b></span></div>' +
+          '<div class="module-footer"><span>压缩内存</span><button class="btn ghost sm" type="button" data-tab="zram">管理 ZRAM<svg class="icon"><use href="#i-chevron"></use></svg></button></div>' +
         '</section>' +
-        '<section class="card node-card" aria-label="Loop Swap 摘要">' +
+        '<section class="card module-card" aria-label="Loop Swap 摘要">' +
           '<div class="node-head"><span class="icon-box blue"><svg class="icon"><use href="#i-loop"></use></svg></span>' +
           '<div class="node-info"><div class="node-title-row"><h2>Loop Swap</h2>' + statusBadge(ls) + '</div>' +
-          '<span class="node-sub">' + esc(lp.path) + '</span></div></div>' +
-          '<div class="node-metric"><b>' + esc(fmtBytes(lUsed)) + '</b><span>/ ' + esc(fmtBytes(lTotal)) + ' 已用</span></div>' +
+          '<span class="node-sub">' + esc(lp.active ? lDev : (lp.fileExists ? '交换文件已就绪' : '交换文件未创建')) + '</span></div></div>' +
+          '<div class="module-metric"><span>当前 Swap 已用</span><div class="node-metric"><b>' + esc(fmtBytes(lUsed)) + '</b><span>/ ' + esc(fmtBytes(lTotal)) + '</span></div></div>' +
           '<div class="bar"><span class="bar-fill blue" style="width:' + lPct.toFixed(1) + '%"></span></div>' +
-          '<div class="node-stats">' +
-            '<div class="node-stat"><span>映射模式</span><b>' + esc(lMode) + '</b></div>' +
-            '<div class="node-stat"><span>交换文件</span><b>' + (lp.fileExists ? esc(fmtBytes(lp.fileBytes)) : '未创建') + '</b></div>' +
-            '<div class="node-stat"><span>优先级</span><b>' + esc(lPrio) + '</b></div>' +
-          '</div>' +
-          '<div class="node-foot"><button class="btn ghost sm" type="button" data-tab="loop">管理 Swap<svg class="icon"><use href="#i-chevron"></use></svg></button><span class="spacer"></span>' +
-          '<span class="pill ' + (lp.active && lp.mode === 'loop' ? 'info' : 'neutral') + '"><i class="dot"></i>' + esc(lp.device ? lp.device.split('/').pop() : (lp.fileExists ? '文件已就绪' : '未创建')) + '</span></div>' +
+          '<div class="module-meta"><span>映射模式<b>' + esc(lMode) + '</b></span><span>文件大小<b>' + (lp.fileExists ? esc(fmtBytes(lp.fileBytes)) : '未创建') + '</b></span>' +
+          '<span>优先级<b>' + esc(lPrio) + '</b></span></div>' +
+          '<div class="module-footer"><span>磁盘交换空间</span><button class="btn ghost sm" type="button" data-tab="loop">管理 Swap<svg class="icon"><use href="#i-chevron"></use></svg></button></div>' +
         '</section>' +
-      '</div>' +
-      '<section class="card swaps-card" aria-label="活动 Swap 列表">' +
-        '<div class="card-head"><div class="card-title"><span class="icon-box slate"><svg class="icon"><use href="#i-hard-drive"></use></svg></span>' +
-        '<div><h2>活动 Swap 区域</h2><p>内核 /proc/swaps 的实时快照 · 优先级数值越大越先使用</p></div></div>' +
-        '<span class="pill neutral"><i class="dot"></i>' + m.swaps.length + ' 个区域</span></div>' +
-        swapsBody +
-      '</section>';
+      '</div>' + otherCard;
 
     $('#overviewContent').innerHTML = html;
   }
@@ -813,6 +779,12 @@
     };
   }
 
+  function zramFormMatches(f) {
+    var cur = readZramForm();
+    return cur.enabled === f.enabled && cur.size === f.size && cur.algo === f.algo &&
+      cur.prio === f.prio && cur.mem === f.mem && cur.dev === f.dev;
+  }
+
   function updateZramDirtyUI() {
     var m = S.model;
     if (!m) return;
@@ -894,7 +866,7 @@
     var z = m.zram;
     var zs = zramStatus(m);
     setPill($('#zramStatusPill'), zs);
-    setPill($('#zramSnapState'), zs);
+    syncRestartNote('#zramRestartNote', zramConfigDiffers(m), m);
 
     var algo = z.exists ? (z.algo || '—') : (m.cfg.zramAlgo || '—');
     $('#zramSnapSub').textContent = z.exists
@@ -917,7 +889,7 @@
     $('#zramOrig').textContent = ready ? fmtBytes(z.orig) : '—';
     $('#zramCompr').textContent = ready ? fmtBytes(z.compr) : '—';
     $('#zramMemUsed').textContent = ready ? fmtBytes(z.memUsed) : '—';
-    $('#zramMemLimit').textContent = !z.exists ? '—' : (z.memLimit > 0 ? fmtBytes(z.memLimit) : (m.caps.memLimit ? '不限' : '不支持'));
+    $('#zramMemLimitStat').textContent = !z.exists ? '—' : (z.memLimit > 0 ? fmtBytes(z.memLimit) : (m.caps.memLimit ? '不限' : '不支持'));
     $('#zramSame').textContent = ready ? fmtInt(z.samePages) : '—';
     $('#zramCompacted').textContent = (z.exists && z.disksize > 0) ? fmtInt(z.compacted) : '—';
 
@@ -971,6 +943,11 @@
       size: parseStrictInt($('#loopSizeNum').value),
       prio: parseStrictInt($('#loopPrio').value)
     };
+  }
+
+  function loopFormMatches(f) {
+    var cur = readLoopForm();
+    return cur.enabled === f.enabled && cur.size === f.size && cur.prio === f.prio;
   }
 
   function updateLoopDirtyUI() {
@@ -1027,7 +1004,7 @@
     var lp = m.loop;
     var ls = loopStatus(m);
     setPill($('#loopStatusPill'), ls);
-    setPill($('#loopSnapState'), ls);
+    syncRestartNote('#loopRestartNote', loopConfigDiffers(m), m);
 
     var fileNode = $('#flowFile'), loopNode = $('#flowLoop'), swapNode = $('#flowSwap');
     var links = $$('#view-loop .flow-link');
@@ -1109,6 +1086,11 @@
     };
   }
 
+  function settingsFormMatches(f) {
+    var cur = readSettingsForm();
+    return cur.auto === f.auto && cur.swap === f.swap;
+  }
+
   function updateSettingsDirtyUI() {
     var m = S.model;
     if (!m) return;
@@ -1141,8 +1123,14 @@
     $('#infoArch').textContent = m.arch + ' / ' + m.device;
     $('#infoBridge').textContent = bridge ? bridge.label : '未连接';
     $('#infoDataDir').textContent = m.dataDir;
-    $('#footerVersion').textContent = m.version;
-    $('#footerRuntime').textContent = m.framework + ' · Linux ' + shortKernel(m.kernel) + ' · ' + m.arch;
+
+    var diagnostics = $('#swapDiagnostics');
+    if (diagnostics) {
+      diagnostics.innerHTML = m.swaps.length
+        ? '<div class="swap-list"><div class="swap-row swap-head"><span>设备</span><span>类型</span><span>已用 / 总量</span><span class="swap-prio">优先级</span></div>' +
+          m.swaps.map(function (s) { return swapRowHtml(s, m); }).join('') + '</div>'
+        : '<div class="empty compact-empty"><b>当前没有活动的 Swap 区域</b><p>启用 ZRAM 或 Loop Swap 后，这里会显示完整内核快照。</p></div>';
+    }
 
     var caps = [
       ['zram 设备', m.caps.zram],
@@ -1161,26 +1149,41 @@
   // ---------------------------------------------------------------------------
 
   function syncButtons() {
-    var m = S.model, busy = S.busy || !!S.job;
+    var m = S.model, starting = S.busy;
+    var deviceBusy = !!(S.busy || S.job || S.pumpingQueue || S.operationQueue.length);
     var z = m ? m.zram : null;
     var canCompact = !!(m && m.caps.compact && z.exists && z.disksize > 0);
     var canRelease = !!(m && z.exists && (z.active || z.disksize > 0));
     var canStop = !!(m && (m.loop.active || m.loop.attached));
     var canPurge = !!(m && m.loop.fileExists);
 
-    $$('[data-action="zram-compact"]').forEach(function (b) { b.disabled = busy || !canCompact; });
-    setDisabled('#zramReleaseBtn', busy || !canRelease);
-    setDisabled('#loopStopBtn', busy || !canStop);
-    setDisabled('#loopPurgeBtn', busy || !canPurge);
+    $$('[data-action="zram-compact"]').forEach(function (b) { b.disabled = deviceBusy || !canCompact; });
+    setDisabled('#zramReleaseBtn', deviceBusy || !canRelease);
+    setDisabled('#loopStopBtn', deviceBusy || !canStop);
+    setDisabled('#loopPurgeBtn', deviceBusy || !canPurge);
 
-    setDisabled('#zramApplyBtn', busy);
-    setDisabled('#zramResetBtn', busy || !S.dirty.zram);
-    setDisabled('#loopApplyBtn', busy);
-    setDisabled('#loopResetBtn', busy || !S.dirty.loop);
-    setDisabled('#settingsSaveBtn', busy);
-    setDisabled('#settingsResetBtn', busy || !S.dirty.settings);
+    // Configuration stays editable during long jobs. Submitting adds or updates
+    // a queued operation instead of blocking the next change.
+    setDisabled('#zramApplyBtn', starting);
+    setDisabled('#zramSaveBtn', starting);
+    setDisabled('#zramResetBtn', !S.dirty.zram);
+    setDisabled('#loopApplyBtn', starting);
+    setDisabled('#loopSaveBtn', starting);
+    setDisabled('#loopResetBtn', !S.dirty.loop);
+    setDisabled('#settingsSaveBtn', starting);
+    setDisabled('#settingsResetBtn', !S.dirty.settings);
 
-    var mf = m && m.caps.memLimit;
+    var canQueue = !starting && !!(S.job || S.operationQueue.length);
+    function caption(sel, normal, queued) {
+      var btn = $(sel), span = btn ? btn.querySelector('span') : null;
+      if (span) span.textContent = canQueue ? queued : normal;
+    }
+    caption('#zramApplyBtn', '保存并应用', '加入队列');
+    caption('#zramSaveBtn', '保存，重启生效', '排队保存');
+    caption('#loopApplyBtn', '保存并应用', '加入队列');
+    caption('#loopSaveBtn', '保存，重启生效', '排队保存');
+    caption('#settingsSaveBtn', '保存设置', '排队保存');
+
     var compactBtn = $('#zramCompactBtn');
     if (compactBtn) compactBtn.title = canCompact ? '对 zram 执行 compact 碎片整理' : 'ZRAM 未初始化或内核不支持 compact';
     var rel = $('#zramReleaseBtn');
@@ -1189,7 +1192,6 @@
     if (stop) stop.title = canStop ? 'swapoff 并分离 loop 设备，保留交换文件' : '当前没有活动的 Loop Swap';
     var purge = $('#loopPurgeBtn');
     if (purge) purge.title = canPurge ? '停用并删除交换文件' : '交换文件尚未创建';
-    void mf;
   }
 
   function populateForms(force) {
@@ -1266,7 +1268,70 @@
     }
   }
 
-  async function runAction(fn, btn) {
+  function pumpOperationQueue() {
+    if (S.pumpingQueue || S.busy || S.job) { updateJobNotice(); return; }
+    var item = S.operationQueue.shift();
+    if (!item) { updateJobNotice(); syncButtons(); return; }
+    S.pumpingQueue = true;
+    syncButtons();
+    updateJobNotice();
+    var started;
+    try { started = item.start(); } catch (e) { started = Promise.reject(e); }
+    Promise.resolve(started).then(function (result) {
+      item.resolve(result);
+    }, function (err) {
+      toast((err && err.message) ? err.message : String(err), 'error', 7000);
+      item.resolve(false);
+    }).then(function () {
+      S.pumpingQueue = false;
+      syncButtons();
+      updateJobNotice();
+      pumpOperationQueue();
+    });
+  }
+
+  function enqueueOperation(start, opts) {
+    opts = opts || {};
+    return new Promise(function (resolve) {
+      var wasActive = !!(S.pumpingQueue || S.busy || S.job || S.operationQueue.length);
+      var item = {
+        start: start,
+        resolve: resolve,
+        form: opts.form || '',
+        coalesce: !!opts.coalesce
+      };
+      var replaced = false;
+      if (item.coalesce && item.form) {
+        for (var i = S.operationQueue.length - 1; i >= 0; i--) {
+          var old = S.operationQueue[i];
+          if (old.coalesce && old.form === item.form) {
+            old.resolve(false);
+            S.operationQueue[i] = item;
+            replaced = true;
+            break;
+          }
+        }
+      }
+      if (!replaced) {
+        if (S.operationQueue.length >= 12) {
+          toast('等待队列已满，请先让部分任务执行', 'warn');
+          resolve(false);
+          return;
+        }
+        S.operationQueue.push(item);
+      }
+      if (wasActive) {
+        var msg = opts.queuedMessage || '已加入队列，当前任务完成后自动执行';
+        if (replaced) msg = '已更新该分区待执行的任务，只保留最新提交';
+        toast(msg, 'info', 2600);
+      }
+      syncButtons();
+      updateJobNotice();
+      pumpOperationQueue();
+    });
+  }
+
+  async function startAction(fn, btn) {
     if (S.busy || S.job) return false;
     S.busy = true;
     document.body.classList.add('is-busy');
@@ -1287,9 +1352,14 @@
     return ok;
   }
 
+  function runAction(fn, btn, opts) {
+    opts = opts || {};
+    return enqueueOperation(function () { return startAction(fn, btn); }, opts);
+  }
+
   function successToastFor(message, fallback) {
     var text = message || fallback;
-    var warn = /回退|降级|失败/.test(text);
+    var warn = /回退|降级|失败|自动应用已关闭/.test(text);
     toast(text, warn ? 'warn' : 'success', warn ? 6500 : 3800);
   }
 
@@ -1301,16 +1371,35 @@
     loop_purge: '正在删除交换文件'
   };
 
+  var JOB_START_MESSAGES = {
+    zram_apply: '已开始应用 ZRAM 配置',
+    zram_compact: '已开始压缩整理 ZRAM',
+    zram_release: '已开始释放 ZRAM 内容',
+    loop_apply: '已开始应用 Loop Swap 配置',
+    loop_purge: '已开始删除交换文件'
+  };
+
   function sleep(ms) {
     return new Promise(function (resolve) { setTimeout(resolve, ms); });
   }
 
   function updateJobNotice() {
     var el = $('#busyNotice'), txt = $('#busyNoticeText');
-    if (!el || !txt || !S.job) return;
+    if (!el || !txt) return;
+    var waiting = S.operationQueue.length;
+    if (!S.job) {
+      if (S.busy && S.pumpingQueue) {
+        txt.textContent = '正在处理设置' + (waiting ? ' · 待执行 ' + waiting + ' 项' : '');
+        el.hidden = false;
+      } else {
+        el.hidden = true;
+      }
+      return;
+    }
     var label = S.job.label || JOB_LABELS[S.job.action] || '正在处理';
     var secs = Math.max(0, Math.floor(Date.now() / 1000) - num(S.job.startedAt, 0));
-    txt.textContent = label + (secs >= 1 ? ' · 已用时 ' + secs + 's' : '');
+    txt.textContent = label + (secs >= 1 ? ' · 已用时 ' + secs + 's' : '') +
+      (waiting ? ' · 待执行 ' + waiting + ' 项' : '');
     el.hidden = false;
   }
 
@@ -1371,7 +1460,7 @@
     }
   }
 
-  async function runJob(action, args, btn, opts) {
+  async function startJob(action, args, btn, opts) {
     opts = opts || {};
     if (S.busy || S.job) return false;
     S.busy = true;
@@ -1390,12 +1479,23 @@
       syncButtons();
     }
     if (!startKv || startKv.job_state === 'idle') return false;
+    toast(opts.startMessage || JOB_START_MESSAGES[action] || '任务已开始，可继续操作', 'info', 2200);
     var job = {
       action: action,
       startedAt: num(startKv.job_started, Math.floor(Date.now() / 1000)),
       label: opts.label || JOB_LABELS[action] || '正在处理'
     };
     return await watchJob(job, opts);
+  }
+
+  function runJob(action, args, btn, opts) {
+    opts = opts || {};
+    var form = opts.form || (action.indexOf('zram_') === 0 ? 'zram' : (action.indexOf('loop_') === 0 ? 'loop' : ''));
+    return enqueueOperation(function () { return startJob(action, args, btn, opts); }, {
+      form: form,
+      coalesce: !!opts.coalesce,
+      queuedMessage: opts.queuedMessage
+    });
   }
 
   async function resumeJobIfAny() {
@@ -1410,10 +1510,11 @@
         label: JOB_LABELS[action] || '正在处理'
       }, { fallback: '操作已完成' });
     } catch (e) { /* status polling will retry on next refresh */ }
+    finally { pumpOperationQueue(); }
   }
 
   async function handleAction(action, btn) {
-    if (S.busy || S.job) return;
+    if (S.busy || (S.job && action !== 'open-logs')) return;
     var m = S.model;
     if (!m) return;
 
@@ -1486,7 +1587,7 @@
 
   async function onZramSubmit(e) {
     if (e) e.preventDefault();
-    if (S.busy || S.job) return;
+    if (S.busy) return;
     var m = S.model;
     if (!m) return;
     var v = validateZramForm();
@@ -1521,13 +1622,32 @@
 
     await runJob('zram_apply', [f.size, f.algo, f.prio, f.mem, f.enabled, f.dev], $('#zramApplyBtn'), {
       fallback: 'ZRAM 配置已应用',
-      onSuccess: function () { S.dirty.zram = false; }
+      form: 'zram',
+      coalesce: true,
+      queuedMessage: 'ZRAM 配置已加入队列，当前任务完成后自动执行',
+      onSuccess: function () { if (zramFormMatches(f)) S.dirty.zram = false; }
+    });
+  }
+
+  async function onZramSave() {
+    if (S.busy || !S.model) return;
+    var v = validateZramForm();
+    if (!v.ok) { toast(v.error, 'warn', 4500); return; }
+    var f = v.value;
+    await runAction(async function () {
+      var kv = await apiCall('zram_save', [f.size, f.algo, f.prio, f.mem, f.enabled, f.dev], 15000);
+      if (zramFormMatches(f)) S.dirty.zram = false;
+      successToastFor(kv.message, 'ZRAM 配置已保存，重启后应用');
+    }, $('#zramSaveBtn'), {
+      form: 'zram',
+      coalesce: true,
+      queuedMessage: 'ZRAM 的“重启后应用”已加入保存队列'
     });
   }
 
   async function onLoopSubmit(e) {
     if (e) e.preventDefault();
-    if (S.busy || S.job) return;
+    if (S.busy) return;
     var m = S.model;
     if (!m) return;
     var v = validateLoopForm();
@@ -1560,13 +1680,32 @@
 
     await runJob('loop_apply', [f.size, f.prio, f.enabled], $('#loopApplyBtn'), {
       fallback: 'Loop Swap 配置已应用',
-      onSuccess: function () { S.dirty.loop = false; }
+      form: 'loop',
+      coalesce: true,
+      queuedMessage: 'Loop Swap 配置已加入队列，当前任务完成后自动执行',
+      onSuccess: function () { if (loopFormMatches(f)) S.dirty.loop = false; }
+    });
+  }
+
+  async function onLoopSave() {
+    if (S.busy || !S.model) return;
+    var v = validateLoopForm();
+    if (!v.ok) { toast(v.error, 'warn', 4500); return; }
+    var f = v.value;
+    await runAction(async function () {
+      var kv = await apiCall('loop_save', [f.size, f.prio, f.enabled], 15000);
+      if (loopFormMatches(f)) S.dirty.loop = false;
+      successToastFor(kv.message, 'Loop Swap 配置已保存，重启后应用');
+    }, $('#loopSaveBtn'), {
+      form: 'loop',
+      coalesce: true,
+      queuedMessage: 'Loop Swap 的“重启后应用”已加入保存队列'
     });
   }
 
   async function onSettingsSubmit(e) {
     if (e) e.preventDefault();
-    if (S.busy || S.job) return;
+    if (S.busy) return;
     var m = S.model;
     if (!m) return;
     var f = readSettingsForm();
@@ -1577,11 +1716,15 @@
     var autoChanged = f.auto !== m.cfg.autoApply;
     await runAction(async function () {
       var kv = await apiCall('settings_save', [f.auto, f.swap], 30000);
-      S.dirty.settings = false;
+      if (settingsFormMatches(f)) S.dirty.settings = false;
       var msg = kv.message || '设置已保存';
       if (autoChanged) msg += '；开机自动应用策略将在下次开机生效';
       successToastFor(msg, '设置已保存');
-    }, $('#settingsSaveBtn'));
+    }, $('#settingsSaveBtn'), {
+      form: 'settings',
+      coalesce: true,
+      queuedMessage: '设置已加入保存队列，当前任务完成后自动保存'
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -1740,6 +1883,8 @@
     zform.addEventListener('change', onZramInput);
     var zReset = $('#zramResetBtn');
     if (zReset) zReset.addEventListener('click', function () { populateZramForm(true); });
+    var zSave = $('#zramSaveBtn');
+    if (zSave) zSave.addEventListener('click', onZramSave);
 
     // Loop form
     var lform = $('#loopForm');
@@ -1760,6 +1905,8 @@
     lform.addEventListener('change', onLoopInput);
     var lReset = $('#loopResetBtn');
     if (lReset) lReset.addEventListener('click', function () { populateLoopForm(true); });
+    var lSave = $('#loopSaveBtn');
+    if (lSave) lSave.addEventListener('click', onLoopSave);
 
     // Settings form
     var sform = $('#settingsForm');

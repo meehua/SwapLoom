@@ -1,7 +1,7 @@
 id=swaploom
 name=SwapLoom · ZRAM & Loop Swap
-version=v1.0.2
-versionCode=10002
+version=v1.0.3
+versionCode=10003
 author=meehua
 description=ZRAM 与 Loop 映射 Swap 的统一管理器：开机自动应用、手动维护排查（压缩/释放）、Loop 优先（回退直接文件），适配 Linux 4–6 内核；支持 APatch / KernelSU / Magisk。
 updateJson=https://raw.githubusercontent.com/meehua/SwapLoom/main/update.json

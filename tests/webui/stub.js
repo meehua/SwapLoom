@@ -29,7 +29,8 @@
     version: 'v1.0.0', versionCode: 10000,
     auto: 1, swap: 100,
     zEnabled: scenario === 'empty' ? 0 : 1, zDev: 0, zSize: 6144, zAlgo: 'lz4', zPrio: 100, zMemLimit: 0,
-    lEnabled: scenario === 'empty' ? 0 : 1, lSize: 2048, lPrio: 10,
+    zRuntimeAlgo: 'lz4', zRuntimePrio: 100, zRuntimeMemLimit: 0,
+    lEnabled: scenario === 'empty' ? 0 : 1, lSize: 2048, lPrio: 10, lRuntimePrio: 10,
     path: '/data/adb/swaploom/swapfile.img',
     zExists: scenario !== 'empty', zActive: scenario !== 'empty',
     zDisksize: 6144 * MB, zSwapUsed: scenario === 'empty' ? 0 : 1734 * MB,
@@ -52,12 +53,12 @@
     if (state.zActive) {
       var tot = state.zDisksize / 1024;
       swapTotal += tot; swapFree += tot - state.zSwapUsed / 1024; swapCached += 148 * 1024;
-      swaps += '\/dev/block/zram0|partition|' + tot + '|' + (state.zSwapUsed / 1024) + '|' + state.zPrio + ';';
+      swaps += '\/dev/block/zram0|partition|' + tot + '|' + (state.zSwapUsed / 1024) + '|' + state.zRuntimePrio + ';';
     }
     if (state.lActive) {
       swapTotal += 2048 * 1024; swapFree += 2048 * 1024 - state.lSwapUsed / 1024; swapCached += 0;
       var dev = state.lMode === 'loop' ? state.lDev : state.path;
-      swaps += dev + '|file|' + (2048 * 1024) + '|' + (state.lSwapUsed / 1024) + '|' + state.lPrio + ';';
+      swaps += dev + '|file|' + (state.fileBytes / 1024) + '|' + (state.lSwapUsed / 1024) + '|' + state.lRuntimePrio + ';';
     }
     var out = {
       ok: 1, module_version: state.version, module_version_code: state.versionCode,
@@ -72,20 +73,20 @@
       cfg_loop_enabled: state.lEnabled, cfg_loop_size_mb: state.lSize, cfg_loop_priority: state.lPrio, cfg_loop_path: state.path,
       cap_zram: 1, cap_zram_control: 1, cap_zram_compact: 1, cap_zram_mem_limit: 1, cap_loop: 1,
       zram_devices: state.devices, zram_dev: 0, zram_exists: state.zExists ? 1 : 0, zram_node: state.zExists ? '/dev/block/zram0' : '',
-      zram_disksize_bytes: state.zExists ? state.zDisksize : 0, zram_algo: state.zExists ? state.zAlgo : '',
+      zram_disksize_bytes: state.zExists ? state.zDisksize : 0, zram_algo: state.zExists ? state.zRuntimeAlgo : '',
       zram_algos: state.zExists ? 'lzo|lzo-rle|lz4|lz4hc|deflate|842|zstd' : '',
       zram_active: state.zActive ? 1 : 0,
       zram_swap_total_kb: state.zActive ? state.zDisksize / 1024 : 0,
       zram_swap_used_kb: state.zActive ? state.zSwapUsed / 1024 : 0,
-      zram_swap_priority: state.zActive ? state.zPrio : -1,
+      zram_swap_priority: state.zActive ? state.zRuntimePrio : -1,
       zram_orig_bytes: state.zExists ? state.zOrig : 0, zram_compr_bytes: state.zExists ? state.zCompr : 0,
-      zram_mem_used_bytes: state.zExists ? state.zMemUsed : 0, zram_mem_limit_bytes: state.zExists ? state.zMemLimit * MB : 0,
+      zram_mem_used_bytes: state.zExists ? state.zMemUsed : 0, zram_mem_limit_bytes: state.zExists ? state.zRuntimeMemLimit * MB : 0,
       zram_mem_used_max_bytes: state.zExists ? state.zMemMax : 0, zram_same_pages: state.zExists ? state.zSame : 0,
       zram_pages_compacted: state.zExists ? state.zCompacted : 0, zram_backing_dev: state.zBacking,
       loop_path: state.path, loop_file_exists: state.fileExists ? 1 : 0, loop_file_bytes: state.fileExists ? state.fileBytes : 0,
       loop_active: state.lActive ? 1 : 0, loop_mode: state.lMode, loop_device: state.lDev, loop_attached: state.lAttached ? 1 : 0,
-      loop_swap_total_kb: state.lActive ? 2048 * 1024 : 0, loop_swap_used_kb: state.lActive ? state.lSwapUsed / 1024 : 0,
-      loop_swap_priority: state.lActive ? state.lPrio : -1,
+      loop_swap_total_kb: state.lActive ? state.fileBytes / 1024 : 0, loop_swap_used_kb: state.lActive ? state.lSwapUsed / 1024 : 0,
+      loop_swap_priority: state.lActive ? state.lRuntimePrio : -1,
       swaps: swaps, data_avail_kb: 72 * 1024 * 1024,
       boot_status: state.bootStatus, last_log: '[12-16 11:42:07] ZRAM 应用完成：6144MB lz4 prio=100'
     };
@@ -120,7 +121,7 @@
     if (act === 'status') return { code: 0, stdout: statusKV(), stderr: '' };
     if (act === 'zram_compact') {
       state.zCompacted += 2048;
-      return { code: 0, stdout: reply({ ok: 1, message: '已触发 ZRAM 压缩整理' }), stderr: '' };
+      return { code: 0, stdout: reply({ ok: 1, message: 'ZRAM 压缩整理已完成' }), stderr: '' };
     }
     if (act === 'zram_release') {
       state.zActive = false; state.zDisksize = 0; state.zOrig = 0; state.zCompr = 0; state.zMemUsed = 0; state.zSame = 0; state.zSwapUsed = 0;
@@ -130,24 +131,39 @@
       state.lActive = false; state.fileExists = false; state.lAttached = false; state.lMac = 0; state.lDev = ''; state.lSwapUsed = 0;
       return { code: 0, stdout: reply({ ok: 1, message: '已停止 Loop Swap 并删除交换文件' }), stderr: '' };
     }
+    if (act === 'zram_save') {
+      var zsaveSize = parseInt(args[0], 10), zsaveAlgo = args[1], zsavePrio = parseInt(args[2], 10), zsaveMem = parseInt(args[3], 10), zsaveEn = parseInt(args[4], 10);
+      state.zEnabled = zsaveEn; state.zSize = zsaveSize; state.zAlgo = zsaveAlgo || state.zAlgo;
+      state.zPrio = isFinite(zsavePrio) ? zsavePrio : state.zPrio; state.zMemLimit = isFinite(zsaveMem) ? zsaveMem : 0;
+      return { code: 0, stdout: reply({ ok: 1, message: 'ZRAM 配置已保存，' + (state.auto ? '重启后自动应用' : '但开机自动应用已关闭') + '；当前运行状态未改动', restart_required: 1, auto_apply: state.auto }), stderr: '' };
+    }
     if (act === 'zram_apply') {
       var size = parseInt(args[0], 10), algo = args[1], prio = parseInt(args[2], 10), mem = parseInt(args[3], 10), en = parseInt(args[4], 10);
-      state.zEnabled = en; state.zAlgo = algo || state.zAlgo; state.zPrio = prio || state.zPrio; state.zMemLimit = mem || 0;
+      state.zEnabled = en; state.zSize = size; state.zAlgo = algo || state.zAlgo;
+      state.zPrio = isFinite(prio) ? prio : state.zPrio; state.zMemLimit = isFinite(mem) ? mem : 0;
       if (en === 0) {
         state.zActive = false; state.zDisksize = 0; state.zSwapUsed = 0;
         return { code: 0, stdout: reply({ ok: 1, message: 'ZRAM 已停用' }), stderr: '' };
       }
-      state.zSize = size; state.zDisksize = size * MB; state.zExists = true; state.zActive = true;
+      state.zRuntimeAlgo = state.zAlgo; state.zRuntimePrio = state.zPrio; state.zRuntimeMemLimit = state.zMemLimit;
+      state.zDisksize = size * MB; state.zExists = true; state.zActive = true;
       return { code: 0, stdout: reply({ ok: 1, message: 'ZRAM 已应用：' + size + 'MB ' + state.zAlgo }), stderr: '' };
+    }
+    if (act === 'loop_save') {
+      var lsaveSize = parseInt(args[0], 10), lsavePrio = parseInt(args[1], 10), lsaveEn = parseInt(args[2], 10);
+      state.lEnabled = lsaveEn; state.lSize = lsaveSize;
+      state.lPrio = isFinite(lsavePrio) ? lsavePrio : state.lPrio;
+      return { code: 0, stdout: reply({ ok: 1, message: 'Loop Swap 配置已保存，' + (state.auto ? '重启后自动应用' : '但开机自动应用已关闭') + '；当前运行状态未改动', restart_required: 1, auto_apply: state.auto }), stderr: '' };
     }
     if (act === 'loop_apply') {
       var lsize = parseInt(args[0], 10), lprio = parseInt(args[1], 10), len = parseInt(args[2], 10);
-      state.lEnabled = len; state.lPrio = lprio || state.lPrio;
+      state.lEnabled = len; state.lSize = lsize; state.lPrio = isFinite(lprio) ? lprio : state.lPrio;
       if (len === 0) {
         state.lActive = false; state.lAttached = false; state.lDev = ''; state.lMode = 'none'; state.lSwapUsed = 0;
         return { code: 0, stdout: reply({ ok: 1, message: 'Loop Swap 已停用（交换文件保留）' }), stderr: '' };
       }
-      state.lSize = lsize; state.lActive = true; state.fileExists = true; state.lAttached = true; state.lDev = '/dev/block/loop32'; state.lMode = 'loop'; state.fileBytes = lsize * MB;
+      state.lRuntimePrio = state.lPrio;
+      state.lActive = true; state.fileExists = true; state.lAttached = true; state.lDev = '/dev/block/loop32'; state.lMode = 'loop'; state.fileBytes = lsize * MB;
       return { code: 0, stdout: reply({ ok: 1, message: 'Loop Swap 已应用：' + lsize + 'MB → /dev/block/loop32' }), stderr: '' };
     }
     if (act === 'settings_save') {
